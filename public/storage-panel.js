@@ -1,10 +1,14 @@
 import { backupName, exportTree, importFolder, writeExport, zipExport } from "./workspace-transfer.js";
 
 const formatSize = (bytes) => {
-  const units = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ"];
-  const index = Math.min(units.length - 1, bytes > 0 ? Math.floor(Math.log(bytes) / Math.log(1024)) : 0);
-  return new Intl.NumberFormat("ru", { maximumFractionDigits: index ? 1 : 0 })
-    .format(bytes / 1024 ** index) + " " + units[index];
+  const units = ["Б", "Кб", "Мб", "Гб", "Тб"];
+  let size = bytes, unit = 0;
+  while (size >= 1000 && unit < units.length - 1) {
+    size /= 1000;
+    unit++;
+  }
+  return new Intl.NumberFormat("ru", { maximumFractionDigits: unit ? 1 : 0 })
+    .format(size) + "\u00a0" + units[unit];
 };
 
 const element = (tag, text, className) => {
@@ -80,18 +84,23 @@ export function storagePanel(panel, api) {
       rows.append(element("dt", count === undefined ? label : label + " · " + count),
         element("dd", formatSize(bytes)));
     protection.textContent = persistent
-      ? "Браузер предоставил постоянное хранение."
-      : "При нехватке места браузер может удалить данные сайта.";
+      ? "Браузер защищает данные от автоматической очистки при нехватке места."
+      : "При нехватке места браузер может автоматически удалить данные сайта.";
+    if (protect) protect.hidden = persistent === true;
   }
 
   const usageActions = element("div", "", "storage-actions");
   usageActions.append(action("Обновить данные", refresh, "storage-inline"));
-  if (navigator.storage?.persist) {
-    usageActions.append(action("Запросить постоянное хранение", async () => {
+  const protect = navigator.storage?.persist
+    ? action("Запросить защиту от автоочистки", async () => {
       const granted = await navigator.storage.persist();
       await refresh();
-      return granted ? "Постоянное хранение включено." : "Браузер не предоставил постоянное хранение.";
-    }, "storage-inline"));
+      return granted ? "Защита включена." : "Браузер не разрешил защиту от автоочистки.";
+    }, "storage-inline")
+    : null;
+  if (protect) {
+    protect.hidden = true;
+    usageActions.append(protect);
   }
   usage.append(usageActions);
 
