@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { collaborationHandler } from "../api/collaboration.js";
 import { mergeDocument } from "../public/merge-document.js";
+import { mergeAuthorAccess } from "../public/author-access.js";
 import { addReply } from "../lib/discussion.js";
 import {
   fingerprint,
@@ -31,6 +32,16 @@ const sample = {
   kind: "ТЗ",
   style: {},
 };
+
+test("saved author access retains its own document and the latest publication and sync state", () => {
+  const pending = { id: "document", owner: "owner" };
+  const published = { ...pending, published: true, syncedRevision: 4 };
+  assert.deepEqual(mergeAuthorAccess(undefined, pending), pending);
+  assert.deepEqual(mergeAuthorAccess(pending, published), published);
+  assert.deepEqual(mergeAuthorAccess(published, { ...pending, syncedRevision: 2 }), published);
+  assert.deepEqual(mergeAuthorAccess(pending, { ...published, owner: "other" }), pending);
+  assert.deepEqual(mergeAuthorAccess(pending, { ...published, id: "different" }), pending);
+});
 function harness() {
   const handler = collaborationHandler(memoryStore());
   const id = "a".repeat(48),

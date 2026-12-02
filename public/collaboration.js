@@ -234,6 +234,10 @@ export function liveSession({
       if (inFlight) await inFlight;
       return sync();
     },
+    async refresh() {
+      if (inFlight) await inFlight;
+      return sync(true);
+    },
     conflict() {
       return conflict?.snapshot;
     },

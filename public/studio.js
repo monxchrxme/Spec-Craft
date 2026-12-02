@@ -61,6 +61,14 @@ import {
 } from "./collaboration.js";
 import { mergeDocument, sameSnapshot, snapshotOf } from "./merge-document.js";
 import { sharePanel } from "./share-panel.js";
+import {
+  keepAuthorAccess,
+  keepSourceCheckpoint,
+  mergeAuthorAccess,
+  readAuthorAccess,
+  readSourceCheckpoint,
+  removeAuthorAccess,
+} from "./author-access.js";
 import { participantName, presencePanel, presenceSession } from "./presence.js";
 import { enableWikiSuggestions } from "./wiki-suggestions.js";
 import { wikiLinks, specIndex } from "./spec-index.js";
@@ -3013,7 +3021,7 @@ function copyName(name) {
 }
 // File actions may target a background document. Read its latest saved state
 // before changing metadata so edits made in another tab are preserved.
-function updateFile(id, mutate) {
+function updateFile(id, mutate, { quiet = false } = {}) {
   flush();
   if (liveEdit && id === doc.id) {
     const next = mutate(doc);
@@ -3026,12 +3034,12 @@ function updateFile(id, mutate) {
   try {
     const raw = localStorage.getItem(prefix + id);
     if (!raw) {
-      notice("Файл уже удалён.");
+      if (!quiet) notice("Файл уже удалён.");
       return false;
     }
     const latest = readDocument(id, raw);
     if (!latest) {
-      notice("Не удалось прочитать сохранённый файл.");
+      if (!quiet) notice("Не удалось прочитать сохранённый файл.");
       return false;
     }
     const next = mutate(latest);
@@ -3040,6 +3048,7 @@ function updateFile(id, mutate) {
       if (doc?.id === id) doc = next;
     } else {
       localStorage.removeItem(prefix + id);
+      void removeAuthorAccess(prefix + id).catch(() => {});
       docs.delete(id);
       savedRecords.delete(id);
       history.delete(id);
@@ -3047,7 +3056,7 @@ function updateFile(id, mutate) {
     }
     return true;
   } catch {
-    notice("Не удалось сохранить изменение на устройстве.");
+    if (!quiet) notice("Не удалось сохранить изменение на устройстве.");
     return false;
   }
 }
@@ -3831,70 +3840,128 @@ function openSharedReview(share, onClose) {
     },
   }).stop;
 }
-function identifyDiagrams(markdown) {
-  const replacements = [],
-    ids = new Set();
+function documentDiagrams(markdown) {
+  const diagrams = [];
   for (const entry of parse(markdown)) {
     if (entry.t.type !== "fence" || entry.t.info.trim() !== "studio-diagram")
       continue;
     try {
       const graph = JSON.parse(entry.t.content);
-      if (graph.version !== 1 || !Array.isArray(graph.nodes)) continue;
-      if (typeof graph.id !== "string" || !graph.id || ids.has(graph.id)) {
-        graph.id = crypto.randomUUID();
-        replacements.push({ ...entry, replacement: fence(graph) });
-      }
-      ids.add(graph.id);
+      if (graph.version === 1 && Array.isArray(graph.nodes))
+        diagrams.push({ ...entry, graph });
     } catch {
       // Invalid diagrams remain available as Markdown.
     }
   }
+  return diagrams;
+}
+
+function identifyDiagrams(markdown, reference = "") {
+  const diagrams = documentDiagrams(markdown);
+  const previous = reference ? documentDiagrams(reference).map(({ graph }) => graph) : [];
+  const occupied = new Set(diagrams.map(({ graph }) => graph.id).filter(Boolean));
+  const ids = new Set();
+  const replacements = [];
+  for (const { start, end, graph } of diagrams) {
+    if (typeof graph.id === "string" && graph.id && !ids.has(graph.id)) {
+      ids.add(graph.id);
+      continue;
+    }
+    const comparable = ({ id, ...content }) => JSON.stringify(content);
+    const candidates = previous.filter((item) =>
+      typeof item.id === "string" && item.id && !occupied.has(item.id));
+    const content = comparable(graph);
+    const exact = candidates.find((item) => comparable(item) === content);
+    const named = candidates.filter((item) => graph.title && item.title === graph.title);
+    graph.id = exact?.id || (named.length === 1 ? named[0].id : crypto.randomUUID());
+    ids.add(graph.id);
+    occupied.add(graph.id);
+    replacements.push({ start, end, graph });
+  }
   const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
-  for (const { start, end, replacement } of replacements.reverse())
+  for (const { start, end, graph } of replacements.reverse())
     markdown =
       markdown.slice(0, start) +
-      replacement.replace(/\n/g, newline) +
+      fence(graph).replace(/\n/g, newline) +
       markdown.slice(end);
   return markdown;
 }
 
-function sharingDialog() {
+function latestPersonalDocument(id) {
+  try {
+    const raw = localStorage.getItem(prefix + id);
+    if (raw !== savedRecords.get(id) && savedRecords.has(id))
+      return readDocument(id, raw);
+    return docs.get(id);
+  } catch {
+    return docs.get(id);
+  }
+}
+
+async function personalShare(id) {
+  const saved = await readAuthorAccess(prefix + id).catch(() => undefined);
+  return mergeAuthorAccess(latestPersonalDocument(id)?.collaboration, saved);
+}
+
+async function retainPersonalShare(id, update) {
+  let share = update;
+  if (updateFile(id, (latest) => ({
+    ...latest,
+    collaboration: (share = mergeAuthorAccess(latest.collaboration, update)),
+  }), { quiet: true })) return share;
+  try {
+    return await keepAuthorAccess(prefix + id, share);
+  } catch {
+    throw Error("Не удалось сохранить доступ автора. Разрешите сайту сохранять данные в браузере или освободите место.");
+  }
+}
+
+async function sharingDialog() {
   const panel = dialog("Поделиться документом", "");
   modal.classList.add("share-dialog");
   panel.classList.add("share-panel");
   if (liveEdit) {
-    if (liveEdit.role === "owner")
-      sharePanel({ panel, share: { ...liveEdit.share, published: true } });
+    const session = liveEdit;
+    if (session.role !== "owner") return;
+    const id = session.previous;
+    const linked = id && await personalShare(id);
+    if (!panel.isConnected || !modal.open || liveEdit !== session) return;
+    sharePanel({
+      panel,
+      share: { ...session.share, published: true },
+      pull: linked?.id === session.share.id && linked.owner === session.share.owner
+        ? () => pullPersonalChanges(panel, session, id) : undefined,
+      pullLabel: "Подтянуть правки из личного файла",
+    });
     return;
   }
   const id = doc.id;
+  const existing = await personalShare(id);
+  if (!panel.isConnected || !modal.open || doc?.id !== id) return;
   sharePanel({
     panel,
-    share: doc.collaboration,
+    share: existing,
     async publish() {
-      let record = docs.get(id);
-      let share = record?.collaboration;
-      if (!record) throw Error("Файл недоступен.");
+      if (!docs.get(id) || docs.get(id).trashed) throw Error("Файл недоступен.");
+      let share = await personalShare(id);
       if (!share) {
-        share = makeShare();
-        if (
-          !updateFile(id, (latest) => ({
-            ...latest,
-            collaboration: (share = latest.collaboration || share),
-          }))
-        )
-          throw Error("Не удалось сохранить доступ автора на этом устройстве.");
-        record = docs.get(id);
+        const proposed = makeShare();
+        const pending = await keepAuthorAccess(prefix + id, proposed)
+          .catch(() => proposed);
+        share = await retainPersonalShare(id, pending);
       }
       if (!share.published) {
+        const record = docs.get(id);
+        if (!record || record.trashed) throw Error("Файл недоступен.");
         const snapshot = snapshotOf(record);
         snapshot.body = identifyDiagrams(snapshot.body);
         await collaborationRequest(share, { action: "publish", snapshot });
-        share = { ...share, published: true };
-        if (!updateFile(id, (latest) => ({ ...latest, collaboration: share })))
-          throw Error(
-            "Документ опубликован. Повторите действие, чтобы открыть его.",
-          );
+        const published = { ...share, published: true };
+        // The key was durable before publishing. The same cloud document can
+        // be reopened even if we cannot persist its published flag this time.
+        share = await retainPersonalShare(id, published).catch(() => published);
+        if (share.id !== published.id || share.owner !== published.owner)
+          throw Error("Связь с общим документом изменилась. Откройте «Поделиться» ещё раз.");
       }
       return share;
     },
@@ -3908,7 +3975,11 @@ function sharingDialog() {
 
 async function pullSharedChanges(panel, id, share) {
   const isOpen = () => panel.isConnected && modal.open && doc?.id === id;
-  const revision = doc.collaboration?.syncedRevision ?? 0;
+  const saved = await personalShare(id);
+  if (!isOpen()) return "";
+  if (saved?.id !== share.id || saved.owner !== share.owner)
+    throw Error("Связь с общим документом изменилась. Откройте «Поделиться» ещё раз.");
+  const revision = saved.syncedRevision ?? 0;
   const cloud = await collaborationRequest(share);
   if (!isOpen()) return "";
   if (cloud.revision <= revision) return "Новых правок в общем документе нет.";
@@ -3934,23 +4005,23 @@ async function pullSharedChanges(panel, id, share) {
       ? local
       : null;
 
-  function apply(next, backup = false) {
+  async function apply(next, backup = false) {
+    const currentShare = await personalShare(id);
     flush();
     if (
       doc?.id !== id ||
-      doc.collaboration?.id !== share.id ||
-      (doc.collaboration.syncedRevision ?? 0) !== revision ||
+      currentShare?.id !== share.id ||
+      currentShare.owner !== share.owner ||
+      (currentShare.syncedRevision ?? 0) !== revision ||
       !sameSnapshot(doc, local) ||
       !save() ||
       doc?.id !== id ||
       localStorage.getItem(prefix + id) !== savedRecords.get(id)
     )
       throw Error("Личный файл изменился. Подтяните правки ещё раз.");
-    const updated = {
-      ...doc,
-      ...next,
-      collaboration: { ...doc.collaboration, syncedRevision: cloud.revision },
-    };
+    const updated = { ...doc, ...next };
+    const nextShare = { ...currentShare, syncedRevision: cloud.revision };
+    if (updated.collaboration) updated.collaboration = nextShare;
     if (backup) {
       updated.versions = [
         {
@@ -3970,10 +4041,11 @@ async function pullSharedChanges(panel, id, share) {
       render();
       nav();
     }
+    if (!updated.collaboration) await keepAuthorAccess(prefix + id, nextShare);
   }
 
   if (merged) {
-    apply(merged);
+    await apply(merged);
     return sameSnapshot(local, merged)
       ? "Личный файл уже актуален."
       : "Правки добавлены в личный файл.";
@@ -3992,13 +4064,161 @@ async function pullSharedChanges(panel, id, share) {
   const [mine, theirs] = comparison.querySelectorAll("textarea");
   mine.value = local.body;
   theirs.value = remote.body;
-  comparison.querySelector("[data-apply]").onclick = () => {
+  const accept = comparison.querySelector("[data-apply]");
+  accept.onclick = async () => {
+    accept.disabled = true;
     try {
-      apply({ ...remote, style: { ...local.style, ...remote.style } }, true);
-      modal.close();
+      await apply({ ...remote, style: { ...local.style, ...remote.style } }, true);
+      if (comparison.isConnected && modal.open) modal.close();
       notice("Правки добавлены в личный файл.");
     } catch (error) {
       comparison.querySelector('[role="status"]').textContent = error.message;
+    } finally {
+      accept.disabled = false;
+    }
+  };
+  return "";
+}
+
+async function pullPersonalChanges(panel, session, id) {
+  const { share } = session;
+  const isOpen = (box) => box.isConnected && modal.open && liveEdit === session;
+  const bindingMatches = (binding) =>
+    binding?.id === share.id && binding.owner === share.owner;
+  const binding = await personalShare(id);
+  const sourceRecord = latestPersonalDocument(id);
+  if (!isOpen(panel)) return "";
+  if (!bindingMatches(binding) || !sourceRecord || sourceRecord.trashed)
+    throw Error("Связанный личный файл недоступен.");
+  flush();
+  if (!(await session.client.flush()))
+    throw Error("Закройте панель и дождитесь сохранения правок общего документа.");
+  if (!isOpen(panel)) return "";
+
+  const key = prefix + id;
+  const [state, storedCheckpoint] = await Promise.all([
+    collaborationRequest(share),
+    readSourceCheckpoint(key).catch(() => undefined),
+  ]);
+  if (!isOpen(panel)) return "";
+  const cloud = snapshotOf(state.snapshot);
+  const revision = binding.syncedRevision ?? 0;
+  const checkpoint = [storedCheckpoint, session.sourceCheckpoint]
+    .filter((entry) => entry?.sharedId === share.id &&
+      entry.revision > revision && entry.revision <= state.revision)
+    .sort((a, b) => b.revision - a.revision)[0];
+  let base = checkpoint?.snapshot;
+  if (!base) {
+    try {
+      base = revision === state.revision ? cloud : snapshotOf(
+        (await collaborationRequest(share, undefined, undefined, { version: revision }))
+          .version.snapshot,
+      );
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  if (!isOpen(panel)) return "";
+
+  const local = {
+    ...snapshotOf(sourceRecord),
+    name: cloud.name,
+    body: identifyDiagrams(sourceRecord.body, base?.body ?? cloud.body),
+  };
+  if (base) base = { ...base, name: cloud.name };
+  const merged = sameSnapshot(local, cloud) ? cloud :
+    base && mergeDocument(base, local, cloud);
+
+  async function send(next, box) {
+    const currentBinding = await personalShare(id);
+    const current = latestPersonalDocument(id);
+    if (!isOpen(box)) return "";
+    if (!bindingMatches(currentBinding) ||
+        (currentBinding.syncedRevision ?? 0) !== revision ||
+        !current || current.trashed || !sameSnapshot(current, sourceRecord))
+      throw Error("Личный файл изменился. Откройте «Поделиться» и повторите перенос.");
+    let updated = state;
+    if (!sameSnapshot(next, cloud)) {
+      try {
+        updated = await collaborationRequest(share, {
+          action: "save",
+          snapshot: next,
+          revision: state.revision,
+          requestId: crypto.randomUUID(),
+          author: participantName(),
+        });
+      } catch (error) {
+        if (error.status === 409)
+          throw Error("Общий документ изменился. Откройте «Поделиться» и повторите перенос.");
+        throw error;
+      }
+    }
+    const checkpoint = { sharedId: share.id, revision: updated.revision, snapshot: local };
+    session.sourceCheckpoint = checkpoint;
+    await keepSourceCheckpoint(key, checkpoint).catch(() => {});
+    if (!isOpen(box)) return "";
+    if (updated.revision > state.revision) {
+      modal.close();
+      await session.client.refresh();
+      if (liveEdit === session) notice("Правки из личного файла сохранены в общем документе.");
+      return "";
+    }
+    return "Новых правок из личного файла нет.";
+  }
+
+  if (merged) return send(merged, panel);
+
+  const mergeField = (select) =>
+    base && mergeDocument(select(base), select(local), select(cloud));
+  const bodyOnly = ({ body }) => ({ body, name: cloud.name, kind: "", style: {} });
+  const body = local.body === cloud.body
+    ? local.body : mergeField(bodyOnly)?.body;
+  const appearanceOnly = (snapshot) => ({ ...snapshot, body: "" });
+  const appearance = sameSnapshot(appearanceOnly(local), appearanceOnly(cloud))
+    ? cloud : mergeField(appearanceOnly);
+  const comparison = dialog(
+    "Сравнить общий и личный документ",
+    (base
+      ? "<p>Часть правок пересекается. Сверьте изменения перед сохранением общего документа.</p>"
+      : "<p>Исходной редакции больше нет в общей истории. Сверьте изменения перед сохранением.</p>") +
+      '<label>Текст общего документа<textarea class="prompt" rows="8" readonly></textarea></label>' +
+      (body === undefined
+        ? '<label>Текст личного файла<textarea class="prompt" rows="8" readonly></textarea></label>' +
+          '<button type="button" data-use-personal>Взять текст личного файла</button>'
+        : "") +
+      '<label>Текст после переноса<textarea class="prompt" rows="8"></textarea></label>' +
+      (appearance ? "" :
+        '<label>Оформление и надпись<select><option value="shared">Оставить как в общем документе</option><option value="local">Взять из личного файла</option></select></label>') +
+      '<button class="primary" data-apply>Сохранить в общем документе</button><p role="status"></p>',
+  );
+  const theirs = comparison.querySelector("textarea");
+  const result = comparison.querySelector("textarea:not([readonly])");
+  theirs.value = cloud.body;
+  result.value = body ?? cloud.body;
+  const usePersonal = comparison.querySelector("[data-use-personal]");
+  if (usePersonal) {
+    comparison.querySelectorAll("textarea[readonly]")[1].value = local.body;
+    usePersonal.onclick = () => {
+      result.value = local.body;
+      result.focus();
+    };
+  }
+  const accept = comparison.querySelector("[data-apply]");
+  accept.onclick = async () => {
+    accept.disabled = true;
+    const status = comparison.querySelector('[role="status"]');
+    try {
+      const settings = appearance ||
+        (comparison.querySelector("select").value === "local" ? local : cloud);
+      const message = await send({ ...settings, body: result.value }, comparison);
+      if (message && isOpen(comparison)) {
+        modal.close();
+        notice(message);
+      }
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      accept.disabled = false;
     }
   };
   return "";
@@ -4420,24 +4640,39 @@ host.addEventListener(
 function transferDialog() {
   const box = dialog(
     "Перенос данных",
-    "<p>Резервная копия включает папки, документы, шаблоны, версии и доступ автора к замечаниям. Храните её у себя.</p>" +
+    "<p>Резервная копия включает папки, документы, шаблоны, версии и доступ автора к общим документам и замечаниям. Храните её у себя.</p>" +
       option("backup", "Скачать резервную копию", "download") +
       '<label>Загрузить резервную копию<input type="file" accept=".json,application/json"></label>',
   );
-  box.querySelector("button").onclick = () => {
-    if (save())
+  const backup = box.querySelector("button");
+  backup.onclick = async () => {
+    backup.disabled = true;
+    try {
+      flush();
+      save();
+      const active = doc?.id;
+      const templates = readTemplates();
+      const documents = await Promise.all([...docs.values()].map(async ({ ...record }) => {
+        const share = await personalShare(record.id);
+        return share ? { ...record, collaboration: share } : record;
+      }));
       download(
         "SpecCraft-резервная-копия.json",
         JSON.stringify({
           format: "speccraft-backup",
           version: 1,
-          active: doc?.id,
-          documents: [...docs.values()],
+          active,
+          documents,
           folders,
-          templates: readTemplates(),
+          templates,
         }),
         "application/json",
       );
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      backup.disabled = false;
+    }
   };
   box.querySelector("input").onchange = async (event) => {
     const file = event.target.files[0];

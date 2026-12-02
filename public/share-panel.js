@@ -23,7 +23,10 @@ function button(text, handler, className) {
   return node;
 }
 
-export function sharePanel({ panel, share, publish, open, pull }) {
+export function sharePanel({
+  panel, share, publish, open, pull,
+  pullLabel = "Подтянуть правки из общего документа",
+}) {
   const form = element("form", undefined, "share-form");
   const picker = element("select");
   picker.id = "share-role";
@@ -57,7 +60,7 @@ export function sharePanel({ panel, share, publish, open, pull }) {
       )
     : null;
   const pullButton = pull
-    ? button("Подтянуть правки из общего документа", () =>
+    ? button(pullLabel, () =>
         perform(async () => {
           status.textContent = "Проверяем правки…";
           status.textContent = await pull(share);
