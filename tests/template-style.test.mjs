@@ -5,51 +5,38 @@ import {
   pageMargins,
   templateStyle,
 } from "../public/document-style.js";
-import {
-  readTemplates,
-  restoreTemplates,
-  saveTemplate,
-} from "../public/templates.js";
+import { readTemplates, importTemplates } from "../public/templates.js";
 
-test("old and styled templates with the same body survive backup and repeat restore", () => {
+test("old and styled templates with the same body survive backup and repeat restore", async () => {
   const items = new Map();
   const storage = {
-    get length() {
-      return items.size;
-    },
-    key: (i) => [...items.keys()][i],
-    getItem: (k) => items.get(k),
-    setItem: (k, v) => items.set(k, v),
+    read: async ({ prefix }) => new Map([...items]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([key, value]) => [key, { value }])),
   };
-  const old = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "localStorage", {
-    value: storage,
-    configurable: true,
-  });
-  try {
-    const base = { label: "Отчёт", body: "# {{Название}}" };
-    saveTemplate(base);
-    const styled = {
-      ...base,
-      defaults: { Название: "Пример", Лишнее: "удалено" },
-      style: {
-        pdfOrientation: "landscape",
-        pdfMarginLeft: 25,
-        accentHeadings: true,
-      },
-    };
-    assert.equal(restoreTemplates([styled]), 1);
-    const exported = JSON.parse(JSON.stringify(readTemplates()));
-    items.clear();
-    assert.equal(restoreTemplates(exported), 2);
-    assert.equal(restoreTemplates(exported), 0);
-    const restored = readTemplates().find((t) => t.style);
-    assert.deepEqual(restored.style, styled.style);
-    assert.deepEqual(restored.defaults, { Название: "Пример" });
-  } finally {
-    if (old) Object.defineProperty(globalThis, "localStorage", old);
-    else delete globalThis.localStorage;
-  }
+  const restore = async (records) => {
+    const changes = importTemplates(records, await readTemplates(storage));
+    for (const [key, value] of changes) items.set(key, value);
+    return changes.size;
+  };
+  const base = { label: "Отчёт", body: "# {{Название}}" };
+  const styled = {
+    ...base,
+    defaults: { Название: "Пример", Лишнее: "удалено" },
+    style: {
+      pdfOrientation: "landscape",
+      pdfMarginLeft: 25,
+      accentHeadings: true,
+    },
+  };
+  assert.equal(await restore([base, styled]), 2);
+  const exported = JSON.parse(JSON.stringify(await readTemplates(storage)));
+  items.clear();
+  assert.equal(await restore(exported), 2);
+  assert.equal(await restore(exported), 0);
+  const restored = (await readTemplates(storage)).find((t) => t.style);
+  assert.deepEqual(restored.style, styled.style);
+  assert.deepEqual(restored.defaults, { Название: "Пример" });
 });
 
 test("template style imports only supported values and legacy margins retain exact size", () => {

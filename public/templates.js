@@ -123,24 +123,11 @@ function valid(template) {
   );
 }
 
-export function readTemplates() {
-  const result = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key?.startsWith(prefix)) continue;
-      try {
-        const template = JSON.parse(localStorage.getItem(key));
-        if (valid(template))
-          result.push({ ...template, id: key.slice(prefix.length) });
-      } catch {
-        /* An invalid entry leaves the rest of the library available. */
-      }
-    }
-  } catch {
-    /* Built-in templates are available without local storage. */
-  }
-  return result.sort((a, b) => a.label.localeCompare(b.label, "ru"));
+export async function readTemplates(storage) {
+  const entries = await storage?.read({ prefix });
+  return [...(entries || [])].flatMap(([key, { value }]) =>
+    valid(value) ? [{ ...value, id: key.slice(prefix.length) }] : []
+  ).sort((a, b) => a.label.localeCompare(b.label, "ru"));
 }
 
 function templateRecord(template) {
@@ -161,31 +148,28 @@ function templateRecord(template) {
   return record;
 }
 
-export function saveTemplate(template) {
+async function saveTemplate(storage, template) {
   if (!valid(template)) throw Error("Укажите название и заполните Markdown.");
   const id = template.id || crypto.randomUUID();
   const record = { id, ...templateRecord(template) };
-  localStorage.setItem(prefix + id, JSON.stringify(record));
+  await storage.commit(new Map([[prefix + id, record]]));
   return record;
 }
 
-export function restoreTemplates(items) {
+export function importTemplates(items, existing) {
   if (!Array.isArray(items) || items.some((template) => !valid(template)))
     throw Error("Повреждена библиотека шаблонов.");
-  const existing = readTemplates();
-  const previous = existing.length;
+  const known = new Set(existing.map((item) => JSON.stringify(templateRecord(item))));
+  const changes = new Map();
   for (const template of items) {
     const record = templateRecord(template);
-    if (
-      existing.some(
-        (item) =>
-          JSON.stringify(templateRecord(item)) === JSON.stringify(record),
-      )
-    )
-      continue;
-    existing.push(saveTemplate(record));
+    const signature = JSON.stringify(record);
+    if (known.has(signature)) continue;
+    known.add(signature);
+    const id = crypto.randomUUID();
+    changes.set(prefix + id, { id, ...record });
   }
-  return existing.length - previous;
+  return changes;
 }
 
 function node(tag, text, className) {
@@ -217,10 +201,12 @@ export function templateTools({
   applyAppearance,
   preview,
   diagrams,
+  storage,
 }) {
-  function createFrom(initial = "spec") {
+  async function createFrom(initial = "spec") {
     const panel = dialog("Новый документ", "");
-    const own = readTemplates();
+    const own = await readTemplates(storage).catch(() => []);
+    if (!panel.isConnected || !panel.closest("dialog").open) return;
     const options = new Map([
       ...Object.entries(builtinTemplates),
       ...own.map((t) => [t.id, t]),
@@ -360,10 +346,10 @@ export function templateTools({
       node("button", "Сохранить шаблон", "primary"),
     );
     panel.append(button("← Шаблоны", library), form, status);
-    form.onsubmit = (event) => {
+    form.onsubmit = async (event) => {
       event.preventDefault();
       try {
-        const saved = saveTemplate({
+        const saved = await saveTemplate(storage, {
           ...template,
           label: title.value,
           body: source.value,
@@ -380,9 +366,10 @@ export function templateTools({
     };
   }
 
-  function library(selected) {
+  async function library(selected) {
     const panel = dialog("Шаблоны", "");
-    const own = readTemplates();
+    const own = await readTemplates(storage).catch(() => []);
+    if (!panel.isConnected || !panel.closest("dialog").open) return;
     const items = new Map([
       ...Object.entries(builtinTemplates),
       ...own.map((t) => [t.id, t]),
@@ -466,10 +453,10 @@ export function templateTools({
         );
       if (template.id)
         tools.append(
-          button("Удалить шаблон", () => {
+          button("Удалить шаблон", async () => {
             if (!confirm("Удалить шаблон «" + template.label + "»?")) return;
             try {
-              localStorage.removeItem(prefix + template.id);
+              await storage.commit(new Map([[prefix + template.id, undefined]]));
               library();
             } catch {
               status.textContent = "Не удалось удалить шаблон.";

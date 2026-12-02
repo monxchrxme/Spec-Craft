@@ -189,7 +189,7 @@ export function specPanels(api) {
     const create = element("button", "Создать проверку", "primary");
     form.append(field("Название новой проверки", name), create);
     box.append(form);
-    form.onsubmit = (e) => {
+    form.onsubmit = async (e) => {
       e.preventDefault();
       actual(() => {
         const title = name.value.trim().replace(/[\r\n]+/g, " ");
@@ -306,7 +306,7 @@ export function specPanels(api) {
       element("button", "Зафиксировать версию", "primary"),
     );
     box.append(form);
-    form.onsubmit = (e) => {
+    form.onsubmit = async (e) => {
       e.preventDefault();
       const title = name.value.trim();
       if (!title) return;
@@ -317,7 +317,7 @@ export function specPanels(api) {
         state: states[0],
       };
       if (
-        api.update((latest) => ({
+        await api.update((latest) => ({
           ...latest,
           versions: [
             { ...snapshot, body: latest.body, style: latest.style || {} },
@@ -355,9 +355,9 @@ export function specPanels(api) {
       pick(
         "Статус версии",
         states.map((s) => [s, s]),
-        (state) => {
+        async (state) => {
           if (
-            api.update((latest) => ({
+            await api.update((latest) => ({
               ...latest,
               versions: (latest.versions || []).map((item) =>
                 item.id === id ? { ...item, state } : item,
@@ -397,7 +397,7 @@ export function specPanels(api) {
           if (!share) {
             share = makeShare();
             if (
-              !api.update(
+              !await api.update(
                 (latest) => ({
                   ...latest,
                   versions: latest.versions.map((item) =>
@@ -427,7 +427,7 @@ export function specPanels(api) {
           });
           if (!share.published) {
             const published = { ...share, published: true };
-            api.update(
+            await api.update(
               (latest) => ({
                 ...latest,
                 versions: latest.versions.map((item) =>

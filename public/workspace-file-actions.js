@@ -77,10 +77,18 @@ export function workspaceFileActions(section, { open, rename, move }) {
         if (focus) findRow(key, folder)?.querySelector(".file")?.focus({ preventScroll: true });
       }
       editing = { cancel: () => close(false) };
-      form.onsubmit = (event) => {
+      form.onsubmit = async (event) => {
         event.preventDefault();
         const value = input.value.trim();
-        if (!value || !rename(key, folder, value)) return;
+        if (!value || input.disabled) return;
+        input.disabled = true;
+        const saved = await rename(key, folder, value);
+        if (!form.isConnected && !saved) return;
+        input.disabled = false;
+        if (!saved) {
+          input.focus();
+          return;
+        }
         close(true);
         next();
       };

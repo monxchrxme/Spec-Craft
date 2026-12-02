@@ -28,6 +28,7 @@ export function workspaceKeys(id) {
     docs: prefix + "doc:",
     folders: id ? prefix + "folders" : folderStorageKey,
     active: prefix + "active",
+    stamp: prefix + "workspace-version",
   };
 }
 
@@ -40,31 +41,25 @@ export function activeWorkspace() {
   }
 }
 
-function documentKeys(prefix) {
-  return Object.keys(localStorage).filter((key) => key.startsWith(prefix));
+export async function readWorkspace(storage, keys) {
+  const entries = await storage.read({
+    prefix: keys.docs, keys: [keys.folders, keys.stamp],
+  });
+  const documents = [...entries].filter(([key]) => key.startsWith(keys.docs))
+    .map(([, record]) => record.value);
+  const folders = readFolders(entries.get(keys.folders)?.value);
+  return Object.defineProperty({ documents, folders }, "entries", { value: entries });
 }
 
-export function readWorkspace(keys) {
-  const documents = documentKeys(keys.docs).map((key) => JSON.parse(localStorage.getItem(key)));
-  if (documents.some((doc) => !doc || typeof doc.id !== "string" ||
-      typeof doc.name !== "string" || typeof doc.body !== "string"))
-    throw Error("В браузере есть личный файл, который не удалось прочитать.");
-  return { documents, folders: readFolders(JSON.parse(localStorage.getItem(keys.folders))) };
-}
-
-export function writeWorkspace(keys, snapshot) {
-  const next = new Map(snapshot.documents.map((doc) => [keys.docs + doc.id, JSON.stringify(doc)]));
-  next.set(keys.folders, JSON.stringify(snapshot.folders));
-  const oldKeys = new Set([...documentKeys(keys.docs), keys.folders, ...next.keys()]);
-  const previous = new Map([...oldKeys].map((key) => [key, localStorage.getItem(key)]));
-  const changed = [...oldKeys].filter((key) => (next.get(key) ?? null) !== previous.get(key));
-  try {
-    for (const key of changed) if (!next.has(key)) localStorage.removeItem(key);
-    for (const key of changed) if (next.has(key)) localStorage.setItem(key, next.get(key));
-  } catch (error) {
-    for (const key of changed) localStorage.removeItem(key);
-    for (const key of changed) if (previous.get(key) !== null)
-      localStorage.setItem(key, previous.get(key));
-    throw error;
-  }
+export async function writeWorkspace(storage, keys, snapshot, previous) {
+  const next = new Map(snapshot.documents.map((doc) => [keys.docs + doc.id, doc]));
+  next.set(keys.folders, snapshot.folders);
+  const checked = new Map([[keys.stamp, previous.entries.get(keys.stamp)?.version]]);
+  const changes = new Map();
+  for (const [key, record] of previous.entries)
+    if (key !== keys.stamp && !next.has(key)) changes.set(key, undefined);
+  for (const [key, value] of next)
+    if (JSON.stringify(value) !== JSON.stringify(previous.entries.get(key)?.value))
+      changes.set(key, value);
+  return storage.commit(changes, { expected: checked, stamp: keys.stamp });
 }

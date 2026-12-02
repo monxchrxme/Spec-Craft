@@ -2154,6 +2154,67 @@ select {
 #modal.share-dialog[open] {
   scrollbar-gutter: stable;
 }
+.storage-panel > section {
+  display: grid;
+  gap: 8px;
+}
+.storage-panel > section + section {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.storage-panel h3,
+.storage-panel p,
+.storage-panel dl {
+  margin: 0;
+}
+.storage-panel small,
+.storage-panel dt {
+  color: var(--muted);
+}
+.storage-panel .storage-usage dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  font-size: 0.88em;
+}
+.storage-panel dd {
+  margin: 0;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.storage-panel progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
+.storage-panel .storage-actions {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.storage-panel .storage-inline {
+  font-size: 0.85em;
+  min-height: 28px;
+  text-align: start;
+}
+.storage-panel section > button {
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.storage-panel label input {
+  display: block;
+  max-width: 100%;
+}
+.storage-panel .storage-status:empty {
+  display: none;
+}
+.storage-panel .storage-status {
+  grid-column: 1 / -1;
+  color: var(--muted);
+}
 .graph-dock > header {
   display: flex;
   align-items: center;

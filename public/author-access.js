@@ -64,3 +64,26 @@ export const removeAuthorAccess = (key) => Promise.all([
   access(key, () => undefined),
   access("source:" + key, () => undefined),
 ]);
+
+export async function savedAuthorAccesses() {
+  const database = await open();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("documents");
+    const store = transaction.objectStore("documents");
+    const keys = store.getAllKeys();
+    const records = store.getAll();
+    transaction.oncomplete = () => resolve(new Map(keys.result.map((key, index) =>
+      [key, records.result[index]])));
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+export async function clearAuthorAccess() {
+  const database = await open();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("documents", "readwrite");
+    transaction.objectStore("documents").clear();
+    transaction.oncomplete = resolve;
+    transaction.onabort = () => reject(transaction.error);
+  });
+}

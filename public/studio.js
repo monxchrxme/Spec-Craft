@@ -1,3 +1,6 @@
+import { storagePanel } from "./storage-panel.js";
+import { exportTree, zipExport } from "./workspace-transfer.js";
+import { clearLegacyStorage, migrateLegacyStorage, openStudioStorage } from "./studio-storage.js";
 import {
   paintDocumentStyle,
   styleControls,
@@ -9,7 +12,7 @@ import { sourceWorkspace } from "./source-workspace.js";
 import { enableDocumentSearch } from "./document-search.js";
 import { markdownSource } from "./markdown-source.js";
 import { documentLabel } from "./document-picker.js";
-import { readTemplates, restoreTemplates, templateTools } from "./templates.js";
+import { readTemplates, importTemplates, templateTools } from "./templates.js";
 import { imageFilesMarkdown, imageSizes, imageWidthMarkdown, supportedImage } from "./images.js";
 import { clipboardBlocks } from "./clipboard-blocks.js";
 import { imageCropForm, imageInspector } from "./image-editor.js";
@@ -67,6 +70,8 @@ import {
   mergeAuthorAccess,
   readAuthorAccess,
   readSourceCheckpoint,
+  savedAuthorAccesses,
+  clearAuthorAccess,
   removeAuthorAccess,
 } from "./author-access.js";
 import { participantName, presencePanel, presenceSession } from "./presence.js";
@@ -217,7 +222,6 @@ try {
 }
 const foldedFolders = new Set();
 try {
-  folders = readFolders(JSON.parse(localStorage.getItem(folderStorageKey)));
   const folds = JSON.parse(localStorage.getItem("buro:folder-folds"));
   if (Array.isArray(folds)) folds.forEach((id) => foldedFolders.add(id));
 } catch {
@@ -234,7 +238,15 @@ let doc,
   loaded = true,
   expandAll = false,
   liveEdit = null,
-  privateSync;
+  privateSync,
+  disk,
+  resettingStorage = false;
+let storageWork = Promise.resolve();
+const serializeStorage = (operation) => {
+  const result = storageWork.then(operation);
+  storageWork = result.catch(() => {});
+  return result;
+};
 function notice(s) {
   clearTimeout(feedbackTimer);
   $("#notice").textContent = s;
@@ -245,19 +257,31 @@ function newDoc(name, body, kind = "Markdown") {
   return { id: crypto.randomUUID(), name, body, kind, style: {}, updated: 0 };
 }
 const availableDocs = () => [...docs.values()].filter((d) => !d.trashed);
-function readDocument(id, raw) {
-  try {
-    const record = JSON.parse(raw);
-    if (
-      record?.id === id &&
-      typeof record.body === "string" &&
-      typeof record.name === "string"
-    )
-      return record;
-  } catch {
-    // A damaged record must not prevent other documents from loading.
-  }
-  return null;
+const validDocument = (record, id = record?.id) => typeof id === "string" &&
+  record?.id === id && typeof record.body === "string" && typeof record.name === "string";
+function sameRecord(first, second) {
+  if (first === second) return true;
+  if (!first || !second || typeof first !== "object" || typeof second !== "object")
+    return false;
+  if (Array.isArray(first) !== Array.isArray(second)) return false;
+  return [...new Set([...Object.keys(first), ...Object.keys(second)])]
+    .every((key) => sameRecord(first[key], second[key]));
+}
+const pendingLocalEdits = new Set();
+function confirmUnsavedExit(event) {
+  if (resettingStorage || !pendingLocalEdits.size) return;
+  event.preventDefault();
+  event.returnValue = "";
+}
+function markLocalEdit(document) {
+  if (!document || liveEdit) return;
+  pendingLocalEdits.add(document);
+  window.addEventListener("beforeunload", confirmUnsavedExit);
+}
+function finishLocalSave(document) {
+  if (document && sameRecord(document, savedRecords.get(document.id)?.value))
+    pendingLocalEdits.delete(document);
+  if (!pendingLocalEdits.size) window.removeEventListener("beforeunload", confirmUnsavedExit);
 }
 let firstVisit = !workspaceId;
 const linkedFile = location.hash.startsWith("#file=")
@@ -265,87 +289,142 @@ const linkedFile = location.hash.startsWith("#file=")
   : null;
 if (linkedFile !== null)
   window.history.replaceState(null, "", location.pathname + location.search);
-let tabFile;
+let tabFile, lastFile;
 try {
   tabFile = sessionStorage.getItem(sessionKey);
+  lastFile = localStorage.getItem(sessionKey);
+  firstVisit = firstVisit && lastFile === null;
 } catch {
-  // Use the last document from this browser when tab storage is unavailable.
+  // A new document can still be opened when the browser blocks preferences.
 }
 try {
-  firstVisit = !workspaceId && localStorage.getItem(sessionKey) === null;
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (!k?.startsWith(prefix)) continue;
-    const raw = localStorage.getItem(k);
-    const record = readDocument(k.slice(prefix.length), raw);
-    if (!record) {
+  disk = await openStudioStorage();
+  await migrateLegacyStorage(disk).then((remaining) => {
+    if (remaining) loaded = false;
+  }).catch(() => { loaded = false; });
+  const workspace = await readWorkspace(disk, storageKeys);
+  folders = workspace.folders;
+  for (const [key, entry] of workspace.entries) {
+    if (!key.startsWith(prefix)) continue;
+    const id = key.slice(prefix.length);
+    if (!validDocument(entry.value, id)) {
       loaded = false;
       continue;
     }
-    docs.set(record.id, record);
-    savedRecords.set(record.id, raw);
+    savedRecords.set(id, entry);
+    docs.set(id, { ...entry.value });
   }
-  doc =
-    [linkedFile, tabFile, localStorage.getItem(sessionKey)]
-      .map((id) => docs.get(id))
-      .find((d) => d && !d.trashed) ||
-    availableDocs()[0];
 } catch {
   loaded = false;
+  try {
+    folders = readFolders(JSON.parse(localStorage.getItem(folderStorageKey)));
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(prefix) || docs.has(key.slice(prefix.length))) continue;
+      try {
+        const value = JSON.parse(localStorage.getItem(key));
+        if (validDocument(value, key.slice(prefix.length))) docs.set(value.id, value);
+      } catch {
+        // Other readable files can still be exported.
+      }
+    }
+  } catch {
+    // The editor can still open and export files.
+  }
 }
+doc = [linkedFile, tabFile, lastFile].map((id) => docs.get(id))
+  .find((d) => d && !d.trashed) || availableDocs()[0];
 if (!doc && firstVisit && !docs.size) {
   const e = examples.spec;
   doc = newDoc(e.name, e.body, e.label);
   docs.set(doc.id, doc);
 }
-function writeRecord(d) {
-  const record = { ...d, updated: Date.now() };
-  const raw = JSON.stringify(record);
-  localStorage.setItem(prefix + d.id, raw);
-  Object.assign(d, record);
-  savedRecords.set(d.id, raw);
-  docs.set(d.id, d);
-  privateSync?.queue();
+
+async function persistedRecord(id) {
+  const key = prefix + id;
+  return (await disk.read({ keys: [key] })).get(key);
 }
+
+async function commitRecord(value, id, expected) {
+  const key = prefix + id;
+  const result = await disk.commit(new Map([[key, value]]), {
+    expected: new Map([[key, expected]]), stamp: storageKeys.stamp,
+  });
+  if (!result) return false;
+  if (value) savedRecords.set(id, { value, version: result.get(key) });
+  else savedRecords.delete(id);
+  privateSync?.queue();
+  return true;
+}
+
+async function writeRecord(record) {
+  const value = { ...record, updated: Date.now() };
+  if (!await commitRecord(value, record.id, undefined))
+    throw Error("Файл с таким идентификатором уже существует.");
+  Object.assign(record, value);
+  docs.set(record.id, record);
+}
+
 function save() {
   clearTimeout(timer);
+  if (resettingStorage) return Promise.resolve(false);
   if (liveEdit) {
     liveEdit.client?.queue();
-    return true;
+    return Promise.resolve(true);
   }
-  try {
-    if (doc && JSON.stringify(doc) !== savedRecords.get(doc.id)) {
-      const base = savedRecords.get(doc.id);
-      const raw = localStorage.getItem(prefix + doc.id);
-      if (base !== undefined && raw !== base) {
-        const incoming = readDocument(doc.id, raw);
-        if (incoming) {
-          docs.set(doc.id, incoming);
-          savedRecords.set(doc.id, raw);
-        } else {
-          docs.delete(doc.id);
-          savedRecords.delete(doc.id);
-        }
-        doc = { ...doc, id: crypto.randomUUID(), name: copyName(doc.name) };
-        delete doc.collaboration;
-        notice("Файл изменён в другой вкладке. Ваши правки сохранены в копии.");
-        docs.set(doc.id, doc);
-        nav();
-      }
-      writeRecord(doc);
-    }
-    localStorage.setItem(sessionKey, doc?.id || "");
+  const editing = doc;
+  const draft = editing && { ...editing };
+  if (editing && !sameRecord(editing, savedRecords.get(editing.id)?.value))
+    markLocalEdit(editing);
+  try { sessionStorage.setItem(sessionKey, editing?.id || ""); } catch { /* Optional. */ }
+  try { localStorage.setItem(sessionKey, editing?.id || ""); } catch { /* Optional. */ }
+  return serializeStorage(async () => {
     try {
-      sessionStorage.setItem(sessionKey, doc?.id || "");
+      if (draft) {
+        const id = editing.id;
+        if (draft.id !== id) {
+          draft.id = id;
+          draft.name = editing.name;
+          delete draft.collaboration;
+        }
+        const baseline = savedRecords.get(id);
+        draft.updated = baseline?.value.updated ?? draft.updated;
+        if (!sameRecord(draft, baseline?.value)) {
+          const value = { ...draft, updated: Date.now() };
+          if (await commitRecord(value, id, baseline?.version)) {
+            editing.updated = value.updated;
+          } else {
+            const incoming = await persistedRecord(id);
+            if (incoming) {
+              docs.set(id, { ...incoming.value });
+              savedRecords.set(id, incoming);
+            } else {
+              docs.delete(id);
+              savedRecords.delete(id);
+            }
+            const copy = { ...value, id: crypto.randomUUID(), name: copyName(value.name) };
+            delete copy.collaboration;
+            await writeRecord(copy);
+            Object.assign(editing, { id: copy.id, name: copy.name, updated: copy.updated });
+            delete editing.collaboration;
+            docs.set(copy.id, editing);
+            if (doc === editing) {
+              try { sessionStorage.setItem(sessionKey, copy.id); } catch { /* Optional. */ }
+              try { localStorage.setItem(sessionKey, copy.id); } catch { /* Optional. */ }
+            }
+            nav();
+            notice("Файл изменён в другой вкладке. Ваши правки сохранены в копии.");
+          }
+        }
+      }
+      finishLocalSave(editing);
+      if (!liveEdit && doc === editing) $("#save").textContent = "";
+      return true;
     } catch {
-      // The browser-wide selection is still available.
+      if (!liveEdit)
+        $("#save").textContent = "Локальное сохранение недоступно · скачайте .md";
+      return false;
     }
-    $("#save").textContent = "";
-    return true;
-  } catch {
-    $("#save").textContent = "Локальное сохранение недоступно · скачайте .md";
-    return false;
-  }
+  });
 }
 function updateWordcount() {
   const plain = doc.body
@@ -355,6 +434,7 @@ function updateWordcount() {
     (plain.match(/[\p{L}\p{N}]+/gu) || []).length + " слов";
 }
 function changed() {
+  markLocalEdit(doc);
   updateWordcount();
   clearTimeout(timer);
   timer = setTimeout(save, 300);
@@ -3008,9 +3088,8 @@ function nameOf(s) {
       .replace(/\.md$/i, "") || "Документ") + ".md"
   );
 }
-function copyName(name) {
-  const stem = name.replace(/\.md$/i, "");
-  const names = new Set(availableDocs().map((d) => d.name));
+function copyName(name, names = new Set(availableDocs().map((d) => d.name))) {
+  const stem = name.replace(/\.(?:md|markdown)$/i, "");
   let count = 1;
   while (true) {
     const candidate =
@@ -3021,7 +3100,8 @@ function copyName(name) {
 }
 // File actions may target a background document. Read its latest saved state
 // before changing metadata so edits made in another tab are preserved.
-function updateFile(id, mutate, { quiet = false } = {}) {
+async function updateFile(id, mutate, { quiet = false } = {}) {
+  if (resettingStorage) return false;
   flush();
   if (liveEdit && id === doc.id) {
     const next = mutate(doc);
@@ -3030,49 +3110,64 @@ function updateFile(id, mutate, { quiet = false } = {}) {
     save();
     return true;
   }
-  if (doc?.id === id && !save()) return false;
-  try {
-    const raw = localStorage.getItem(prefix + id);
-    if (!raw) {
-      if (!quiet) notice("Файл уже удалён.");
-      return false;
+  if (doc?.id === id && !await save()) return false;
+  return serializeStorage(async () => {
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const latest = await persistedRecord(id);
+        if (!latest || !validDocument(latest.value, id)) {
+          if (!quiet) notice("Файл недоступен.");
+          return false;
+        }
+        const active = doc?.id === id ? doc : null;
+        const baseline = active && { ...active };
+        const next = mutate(latest.value);
+        const value = next && { ...next, updated: Date.now() };
+        if (!await commitRecord(value ?? undefined, id, latest.version)) continue;
+        if (next) {
+          if (active && doc === active) {
+            const edits = Object.fromEntries(Object.entries(active)
+              .filter(([key, current]) => current !== baseline[key]));
+            Object.assign(active, value, edits);
+            docs.set(id, active);
+          } else docs.set(id, { ...value });
+        } else {
+          await removeAuthorAccess(prefix + id).catch(() => {});
+          pendingLocalEdits.delete(docs.get(id));
+          docs.delete(id);
+          history.delete(id);
+        }
+        return true;
+      }
+    } catch {
+      // The dialog stays open when the browser cannot write.
     }
-    const latest = readDocument(id, raw);
-    if (!latest) {
-      if (!quiet) notice("Не удалось прочитать сохранённый файл.");
-      return false;
-    }
-    const next = mutate(latest);
-    if (next) {
-      writeRecord(next);
-      if (doc?.id === id) doc = next;
-    } else {
-      localStorage.removeItem(prefix + id);
-      void removeAuthorAccess(prefix + id).catch(() => {});
-      docs.delete(id);
-      savedRecords.delete(id);
-      history.delete(id);
-      privateSync?.queue();
-    }
-    return true;
-  } catch {
     if (!quiet) notice("Не удалось сохранить изменение на устройстве.");
     return false;
-  }
+  });
 }
-function changeFolders(change) {
-  try {
-    const current = readFolders(JSON.parse(localStorage.getItem(folderStorageKey)));
-    const next = change(current);
-    localStorage.setItem(folderStorageKey, JSON.stringify(next));
-    folders = next;
-    privateSync?.queue();
-    nav();
-    return true;
-  } catch (error) {
-    notice(error.message || "Не удалось сохранить папки.");
-    return false;
-  }
+async function changeFolders(change) {
+  if (resettingStorage) return false;
+  return serializeStorage(async () => {
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const entries = await disk.read({ keys: [folderStorageKey] });
+        const current = entries.get(folderStorageKey);
+        const next = change(readFolders(current?.value));
+        if (!await disk.commit(new Map([[folderStorageKey, next]]), {
+          expected: new Map([[folderStorageKey, current?.version]]), stamp: storageKeys.stamp,
+        })) continue;
+        folders = next;
+        privateSync?.queue();
+        nav();
+        return true;
+      }
+      throw Error("Папки изменились в другой вкладке. Повторите действие.");
+    } catch (error) {
+      notice(error.message || "Не удалось сохранить папки.");
+      return false;
+    }
+  });
 }
 function folderNameDialog(parentId = "") {
   const body = dialog("Новая папка",
@@ -3080,11 +3175,11 @@ function folderNameDialog(parentId = "") {
   const form = body.querySelector("form");
   const input = form.querySelector("input");
   input.focus();
-  form.onsubmit = (event) => {
+  form.onsubmit = async (event) => {
     event.preventDefault();
     const name = input.value.trim();
     if (!name) return;
-    const saved = changeFolders((current) => {
+    const saved = await changeFolders((current) => {
       if (parentId && !current.some((item) => item.id === parentId))
         throw Error("Папка уже удалена.");
       if (current.some((item) => item.parentId === parentId &&
@@ -3096,7 +3191,7 @@ function folderNameDialog(parentId = "") {
     if (saved) modal.close();
   };
 }
-function renameSidebarItem(id, folder, name) {
+async function renameSidebarItem(id, folder, name) {
   if (folder) return changeFolders((current) => {
     const entry = current.find((item) => item.id === id);
     if (!entry) throw Error("Папка уже удалена.");
@@ -3105,7 +3200,7 @@ function renameSidebarItem(id, folder, name) {
       throw Error("Папка с таким названием уже существует.");
     return current.map((item) => item.id === id ? { ...item, name } : item);
   });
-  if (!updateFile(id, (latest) => ({ ...latest, name: nameOf(name) }))) return false;
+  if (!await updateFile(id, (latest) => ({ ...latest, name: nameOf(name) }))) return false;
   nav();
   return true;
 }
@@ -3116,14 +3211,14 @@ function folderActions(id) {
     option("new", "Новая вложенная папка", "folder-plus") +
     option("rename", "Переименовать", "pencil") +
     option("remove", "Удалить пустую папку", "trash-2"));
-  body.onclick = (event) => {
+  body.onclick = async (event) => {
     const action = event.target.closest("[data-id]")?.dataset.id;
     if (action === "new") return folderNameDialog(id);
     if (action === "rename") {
       modal.close();
       return fileActionsUI.edit(id, true);
     }
-    if (action === "remove" && changeFolders((current) => {
+    if (action === "remove" && await changeFolders((current) => {
       if (current.some((item) => item.parentId === id) ||
           [...docs.values()].some((item) => item.folderId === id))
         throw Error("Папка содержит вложенные папки или документы, включая корзину.");
@@ -3131,7 +3226,7 @@ function folderActions(id) {
     })) modal.close();
   };
 }
-function moveFilesToFolder(ids, folderId) {
+async function moveFilesToFolder(ids, folderId) {
   if (folderId && !folders.some((item) => item.id === folderId)) {
     notice("Папка уже удалена.");
     return false;
@@ -3140,7 +3235,7 @@ function moveFilesToFolder(ids, folderId) {
   for (const id of ids) {
     const file = docs.get(id);
     if (!file || file.trashed || (file.folderId || "") === folderId) continue;
-    if (!updateFile(id, (latest) => ({ ...latest, folderId: folderId || undefined })))
+    if (!await updateFile(id, (latest) => ({ ...latest, folderId: folderId || undefined })))
       moved = false;
   }
   if (moved) {
@@ -3164,9 +3259,9 @@ function moveFileDialog(id) {
     select.add(new Option(path, folder.id));
   }
   select.value = paths.has(docs.get(id)?.folderId) ? docs.get(id).folderId : "";
-  form.onsubmit = (event) => {
+  form.onsubmit = async (event) => {
     event.preventDefault();
-    if (moveFilesToFolder([id], select.value)) modal.close();
+    if (await moveFilesToFolder([id], select.value)) modal.close();
   };
 }
 function fileActions(id) {
@@ -3179,7 +3274,7 @@ function fileActions(id) {
       option("copy", "Создать копию", "copy") +
       option("trash", "Переместить в корзину", "trash-2"),
   );
-  body.onclick = (event) => {
+  body.onclick = async (event) => {
     const action = event.target.closest("[data-id]")?.dataset.id;
     if (action && (!docs.has(id) || docs.get(id).trashed)) {
       modal.close();
@@ -3204,7 +3299,7 @@ function fileActions(id) {
     }
     if (
       action === "trash" &&
-      updateFile(id, (latest) => ({ ...latest, trashed: true }))
+      await updateFile(id, (latest) => ({ ...latest, trashed: true }))
     ) {
       modal.close();
       if (doc?.id === id) activate(availableDocs()[0]);
@@ -3220,9 +3315,9 @@ function renameFile(id) {
   );
   const input = body.querySelector("input");
   input.value = docs.get(id).name;
-  body.querySelector("button").onclick = () => {
+  body.querySelector("button").onclick = async () => {
     if (
-      updateFile(id, (latest) => ({ ...latest, name: nameOf(input.value) }))
+      await updateFile(id, (latest) => ({ ...latest, name: nameOf(input.value) }))
     ) {
       modal.close();
       nav();
@@ -3240,9 +3335,9 @@ function editDocumentLabel() {
   input.value = doc.kind || "";
   input.focus({ preventScroll: true });
   input.select();
-  form.onsubmit = (event) => {
+  form.onsubmit = async (event) => {
     event.preventDefault();
-    if (!updateFile(id, (latest) => ({ ...latest, kind: input.value.trim() })))
+    if (!await updateFile(id, (latest) => ({ ...latest, kind: input.value.trim() })))
       return;
     modal.close();
     updateDocumentLabel();
@@ -3266,9 +3361,9 @@ function trashDialog() {
         "Будут удалены навсегда документы из корзины (" + trash.length + ").";
       const [cancel, confirm] = panel.querySelectorAll("button");
       cancel.onclick = trashDialog;
-      confirm.onclick = () => {
+      confirm.onclick = async () => {
         for (const item of trash)
-          updateFile(item.id, (latest) => (latest.trashed ? null : latest));
+          await updateFile(item.id, (latest) => (latest.trashed ? null : latest));
         nav();
         trashDialog();
       };
@@ -3282,8 +3377,8 @@ function trashDialog() {
       '<strong></strong><div><button>Восстановить</button><button class="danger">Удалить навсегда</button></div>';
     row.querySelector("strong").textContent = d.name;
     const [restore, remove] = row.querySelectorAll("button");
-    restore.onclick = () => {
-      if (!updateFile(d.id, (latest) => ({ ...latest, trashed: false })))
+    restore.onclick = async () => {
+      if (!await updateFile(d.id, (latest) => ({ ...latest, trashed: false })))
         return;
       modal.close();
       if (!doc) activate(docs.get(d.id));
@@ -3301,8 +3396,8 @@ function trashDialog() {
         "» из хранилища этого браузера. Восстановление из корзины станет недоступно.";
       const [cancel, apply] = confirm.querySelectorAll("button");
       cancel.onclick = trashDialog;
-      apply.onclick = () => {
-        if (!updateFile(d.id, (latest) => (latest.trashed ? null : latest)))
+      apply.onclick = async () => {
+        if (!await updateFile(d.id, (latest) => (latest.trashed ? null : latest)))
           return;
         nav();
         trashDialog();
@@ -3312,6 +3407,7 @@ function trashDialog() {
   }
 }
 const templates = templateTools({
+  storage: disk,
   dialog,
   close: () => modal.close(),
   create,
@@ -3587,6 +3683,7 @@ function exportDialog() {
       '<label>Профиль PDF <select name="pdfProfile"><option value="screen">PDF для экрана</option><option value="a4">Строго A4</option></select></label>' +
       '<label class="style-check"><input type="checkbox" name="pdfNumbers">Номера страниц</label>' +
       option("md", "Скачать Markdown (.md)", "file-text") +
+      option("md-zip", "Скачать Markdown с изображениями (ZIP)", "archive") +
       (liveEdit
         ? option("personal-copy", "Сохранить личную копию", "copy")
         : "") +
@@ -3623,6 +3720,27 @@ function exportDialog() {
     const controls = [...b.querySelectorAll("button,select,input")];
     controls.forEach((control) => (control.disabled = true));
     status.hidden = false;
+    if (action === "md-zip") {
+      status.textContent = "Собираем Markdown и изображения…";
+      try {
+        flush();
+        const { name, body } = doc;
+        const tree = await exportTree({
+          folders: [], documents: [{ name, body: materializeToc(body, md) }],
+        }, md, { manifest: false });
+        const archive = await zipExport(tree);
+        if (!b.isConnected || !modal.open) return;
+        download(name.replace(/\.(?:md|markdown)$/i, "") + ".zip", archive, archive.type);
+        status.textContent = tree.external
+          ? "ZIP готов. Внешних изображений, которые остались ссылками: " + tree.external + "."
+          : "ZIP готов. Распакуйте архив целиком и откройте файл Markdown.";
+      } catch (error) {
+        status.textContent = "Не удалось создать ZIP. " + error.message;
+      } finally {
+        controls.forEach((control) => (control.disabled = false));
+      }
+      return;
+    }
     status.textContent = "Подготовка PDF…";
     try {
       const layout = await requestPdf();
@@ -3887,12 +4005,10 @@ function identifyDiagrams(markdown, reference = "") {
   return markdown;
 }
 
-function latestPersonalDocument(id) {
+async function latestPersonalDocument(id) {
   try {
-    const raw = localStorage.getItem(prefix + id);
-    if (raw !== savedRecords.get(id) && savedRecords.has(id))
-      return readDocument(id, raw);
-    return docs.get(id);
+    const entry = await persistedRecord(id);
+    return entry?.version === savedRecords.get(id)?.version ? docs.get(id) : entry?.value;
   } catch {
     return docs.get(id);
   }
@@ -3900,12 +4016,12 @@ function latestPersonalDocument(id) {
 
 async function personalShare(id) {
   const saved = await readAuthorAccess(prefix + id).catch(() => undefined);
-  return mergeAuthorAccess(latestPersonalDocument(id)?.collaboration, saved);
+  return mergeAuthorAccess((await latestPersonalDocument(id))?.collaboration, saved);
 }
 
 async function retainPersonalShare(id, update) {
   let share = update;
-  if (updateFile(id, (latest) => ({
+  if (await updateFile(id, (latest) => ({
     ...latest,
     collaboration: (share = mergeAuthorAccess(latest.collaboration, update)),
   }), { quiet: true })) return share;
@@ -3965,8 +4081,10 @@ async function sharingDialog() {
       }
       return share;
     },
-    open: (share) => {
+    open: async (share) => {
       if (!panel.isConnected || !modal.open) return;
+      if (!await save()) throw Error("Сначала сохраните правки в личном файле.");
+      if (!panel.isConnected || !modal.open || doc?.id !== id) return;
       openLiveReview(share);
     },
     pull: (share) => pullSharedChanges(panel, id, share),
@@ -4014,9 +4132,9 @@ async function pullSharedChanges(panel, id, share) {
       currentShare.owner !== share.owner ||
       (currentShare.syncedRevision ?? 0) !== revision ||
       !sameSnapshot(doc, local) ||
-      !save() ||
+      !await save() ||
       doc?.id !== id ||
-      localStorage.getItem(prefix + id) !== savedRecords.get(id)
+      !sameSnapshot(doc, local)
     )
       throw Error("Личный файл изменился. Подтяните правки ещё раз.");
     const updated = { ...doc, ...next };
@@ -4035,8 +4153,22 @@ async function pullSharedChanges(panel, id, share) {
         ...(doc.versions || []),
       ];
     }
-    writeRecord(updated);
-    doc = updated;
+    const previous = doc;
+    const committed = await serializeStorage(async () => {
+      if (doc !== previous || !sameSnapshot(doc, local)) return false;
+      updated.updated = Date.now();
+      if (!await commitRecord(updated, id, savedRecords.get(id)?.version)) return false;
+      if (doc === previous && !sameSnapshot(previous, local)) {
+        // Typing that resumed during the write remains an unsaved local change.
+        Object.assign(previous, { updated: updated.updated, collaboration: updated.collaboration });
+      } else {
+        const saved = { ...updated };
+        docs.set(id, saved);
+        if (doc === previous) doc = saved;
+      }
+      return true;
+    });
+    if (!committed) throw Error("Личный файл изменился. Подтяните правки ещё раз.");
     if (!sameSnapshot(local, next)) {
       render();
       nav();
@@ -4086,7 +4218,7 @@ async function pullPersonalChanges(panel, session, id) {
   const bindingMatches = (binding) =>
     binding?.id === share.id && binding.owner === share.owner;
   const binding = await personalShare(id);
-  const sourceRecord = latestPersonalDocument(id);
+  const sourceRecord = await latestPersonalDocument(id);
   if (!isOpen(panel)) return "";
   if (!bindingMatches(binding) || !sourceRecord || sourceRecord.trashed)
     throw Error("Связанный личный файл недоступен.");
@@ -4131,7 +4263,7 @@ async function pullPersonalChanges(panel, session, id) {
 
   async function send(next, box) {
     const currentBinding = await personalShare(id);
-    const current = latestPersonalDocument(id);
+    const current = await latestPersonalDocument(id);
     if (!isOpen(box)) return "";
     if (!bindingMatches(currentBinding) ||
         (currentBinding.syncedRevision ?? 0) !== revision ||
@@ -4487,7 +4619,7 @@ async function leaveLiveEditing(next, { personalCopy = false } = {}) {
     const { body, kind, name, style } = snapshotOf(doc);
     copy = { ...newDoc(copyName(name), body, kind), style };
     try {
-      writeRecord(copy);
+      await serializeStorage(() => writeRecord(copy));
     } catch {
       session.leaving = false;
       notice("Не удалось сохранить личную копию на устройстве.");
@@ -4637,126 +4769,215 @@ host.addEventListener(
   },
   true,
 );
-function transferDialog() {
-  const box = dialog(
-    "Перенос данных",
-    "<p>Резервная копия включает папки, документы, шаблоны, версии и доступ автора к общим документам и замечаниям. Храните её у себя.</p>" +
-      option("backup", "Скачать резервную копию", "download") +
-      '<label>Загрузить резервную копию<input type="file" accept=".json,application/json"></label>',
-  );
-  const backup = box.querySelector("button");
-  backup.onclick = async () => {
-    backup.disabled = true;
-    try {
-      flush();
-      save();
-      const active = doc?.id;
-      const templates = readTemplates();
-      const documents = await Promise.all([...docs.values()].map(async ({ ...record }) => {
-        const share = await personalShare(record.id);
-        return share ? { ...record, collaboration: share } : record;
-      }));
-      download(
-        "SpecCraft-резервная-копия.json",
-        JSON.stringify({
-          format: "speccraft-backup",
-          version: 1,
-          active,
-          documents,
-          folders,
-          templates,
-        }),
-        "application/json",
-      );
-    } catch (error) {
-      notice(error.message);
-    } finally {
-      backup.disabled = false;
-    }
-  };
-  box.querySelector("input").onchange = async (event) => {
-    const file = event.target.files[0];
-    if (!file) return;
-    let imported = 0,
-      chosen;
-    try {
-      const bundle = JSON.parse(await file.text());
-      if (
-        bundle?.format !== "speccraft-backup" ||
-        bundle.version !== 1 ||
-        !Array.isArray(bundle.documents) ||
-        bundle.documents.some(
-          (d) =>
-            !d ||
-            typeof d.id !== "string" ||
-            typeof d.name !== "string" ||
-            typeof d.body !== "string" ||
-            (d.versions !== undefined &&
-              (!Array.isArray(d.versions) ||
-                d.versions.some(
-                  (v) =>
-                    !v ||
-                    typeof v.id !== "string" ||
-                    typeof v.name !== "string" ||
-                    typeof v.body !== "string",
-                ))),
-        )
-      )
-        throw Error("Выберите резервную копию SpecCraft.");
-      const templateCount = restoreTemplates(bundle.templates ?? []);
-      const restoredFolders = mergeFolders(folders, bundle.folders);
-      if (restoredFolders.folders.length > folders.length) {
-        localStorage.setItem(folderStorageKey, JSON.stringify(restoredFolders.folders));
-        folders = restoredFolders.folders;
-        privateSync?.queue();
-      }
+function storageScopes(entries) {
+  const ids = new Set(["", workspaceId]);
+  for (const { key } of entries) {
+    const match = /^speccraft:private:([a-f0-9]{64}):(?:doc:|folders$)/.exec(key);
+    if (match) ids.add(match[1]);
+  }
+  return [...ids];
+}
+
+async function storageStats() {
+  const { entries, attachmentBytes, attachments } = await disk.stats();
+  const sum = (items) => items.reduce((total, item) => total + item.bytes, 0);
+  const documents = entries.filter(({ key }) => key.includes(":doc:"));
+  const current = documents.filter(({ key }) => key.startsWith(prefix));
+  const others = documents.filter(({ key }) => !key.startsWith(prefix));
+  const ownTemplates = entries.filter(({ key }) => key.startsWith("buro:template:"));
+  const other = entries.filter(({ key }) =>
+    !key.includes(":doc:") && !key.startsWith("buro:template:"));
+  return [
+    ["Документы и версии · текущий список", sum(current), current.length],
+    ["Документы и версии · другие списки", sum(others), others.length],
+    ["Встроенные изображения во всех списках", attachmentBytes, attachments],
+    ["Шаблоны", sum(ownTemplates), ownTemplates.length],
+    ["Папки и служебные данные", sum(other)],
+  ];
+}
+
+async function workspaceBackups(all) {
+  flush();
+  await save();
+  const [authors, ownTemplates, stats] = await Promise.all([
+    savedAuthorAccesses().catch(() => new Map()),
+    readTemplates(disk).catch(() => []),
+    all ? disk.stats() : undefined,
+  ]);
+  const ids = all ? storageScopes(stats.entries) : [workspaceId];
+  const bundles = [];
+  let workspaceNumber = 0;
+  for (const id of ids) {
+    const keys = workspaceKeys(id);
+    const snapshot = await readWorkspace(disk, keys).catch((error) => {
+      if (id !== workspaceId) throw error;
+      return { documents: [...docs.values()], folders };
+    });
+    const records = new Map(snapshot.documents.map((record) => [record.id, record]));
+    if (id === workspaceId)
+      for (const [fileId, record] of docs)
+        if (!sameRecord(record, savedRecords.get(fileId)?.value)) records.set(fileId, record);
+    const documents = [...records.values()].map((record) => {
+      const collaboration = mergeAuthorAccess(record.collaboration, authors.get(keys.docs + record.id));
+      return collaboration ? { ...record, collaboration } : record;
+    });
+    bundles.push({
+      id, name: id ? "Личное пространство " + ++workspaceNumber : "Локальные документы",
+      bundle: {
+        format: "speccraft-backup", version: 1,
+        active: id === workspaceId ? (liveEdit?.previous || doc?.id) : undefined,
+        documents, folders: snapshot.folders, templates: ownTemplates,
+      },
+    });
+  }
+  return bundles;
+}
+
+function verifyBackup(bundle) {
+  if (
+    bundle?.format !== "speccraft-backup" || bundle.version !== 1 ||
+    !Array.isArray(bundle.documents) || bundle.documents.some((record) =>
+      !validDocument(record) || !record.id ||
+      (record.versions !== undefined && (!Array.isArray(record.versions) ||
+        record.versions.some((version) => !validDocument(version)))))
+  ) throw Error("Выберите резервную копию SpecCraft или папку с документами.");
+}
+
+async function restoreBackups(data) {
+  if (liveEdit || resettingStorage) throw Error("Сначала выйдите из общего редактора.");
+  flush();
+  if (!await save()) throw Error("Сначала сохраните открытый документ.");
+  const all = data?.format === "speccraft-all-workspaces";
+  if (all && (data.version !== 1 || !Array.isArray(data.workspaces) ||
+      !data.workspaces.length || data.workspaces.some((entry) =>
+        typeof entry?.id !== "string" || (entry.id && !/^[a-f0-9]{64}$/.test(entry.id))) ||
+      new Set(data.workspaces.map(({ id }) => id)).size !== data.workspaces.length))
+    throw Error("Выберите резервную копию SpecCraft.");
+  const bundles = all ? data.workspaces : [{ id: workspaceId, bundle: data }];
+  for (const { bundle } of bundles) verifyBackup(bundle);
+
+  const result = await serializeStorage(async () => {
+    const changes = new Map(), expected = new Map(), allocations = new Map();
+    const ownTemplates = await readTemplates(disk);
+    let imported = 0, templateCount = 0, folderCount = 0;
+    for (const { id, bundle } of bundles) {
+      const keys = workspaceKeys(id);
+      const current = await readWorkspace(disk, keys);
+      expected.set(keys.stamp, current.entries.get(keys.stamp)?.version);
+      const next = new Map(current.documents.map((record) => [record.id, record]));
+      const mapped = mergeFolders(current.folders, bundle.folders);
+      changes.set(keys.folders, mapped.folders);
+      changes.set(keys.stamp, crypto.randomUUID());
+      folderCount += mapped.folders.length - current.folders.length;
+      const usedNames = new Set(current.documents.map(({ name }) => name));
       for (const importedRecord of bundle.documents) {
-        const record = {
-          ...importedRecord,
-          folderId: restoredFolders.ids.get(importedRecord.folderId),
-        };
-        const existing = docs.get(record.id);
-        if (
-          existing &&
-          JSON.stringify({ ...existing, updated: 0 }) ===
-            JSON.stringify({ ...record, updated: 0 })
-        )
-          continue;
-        const next = {
-          ...record,
-          id: existing ? crypto.randomUUID() : record.id,
-          name: existing ? copyName(record.name) : record.name,
-        };
-        writeRecord(next);
-        if (record.id === bundle.active && !next.trashed) chosen = next;
+        const { folderId, ...fields } = importedRecord;
+        const folder = mapped.ids.get(folderId);
+        const record = { ...fields, ...(folder ? { folderId: folder } : {}) };
+        const existing = next.get(record.id);
+        if (existing && sameRecord({ ...existing, updated: 0 }, { ...record, updated: 0 })) continue;
+        if (existing) {
+          record.name = copyName(record.name, usedNames);
+          record.id = crypto.randomUUID();
+        }
+        record.updated = Date.now();
+        usedNames.add(record.name);
+        next.set(record.id, record);
+        changes.set(keys.docs + record.id, record);
+        if (id === workspaceId) allocations.set(record.id, record);
         imported++;
       }
-      if (chosen) switchDoc(chosen);
-      else nav();
-      modal.close();
-      notice(
-        imported || templateCount
-          ? "Загружено документов: " +
-              imported +
-              ". Шаблонов: " +
-              templateCount +
-              "."
-          : "Эти данные уже есть в студии.",
-      );
-    } catch (error) {
-      nav();
-      notice(
-        imported
-          ? "Загружено " +
-              imported +
-              ". Для остальных документов не хватило места."
-          : error.message,
-      );
+      const templates = importTemplates(bundle.templates ?? [], ownTemplates);
+      for (const [key, template] of templates) {
+        ownTemplates.push(template);
+        changes.set(key, template);
+      }
+      templateCount += templates.size;
     }
-    event.target.value = "";
+    const committed = await disk.commit(changes, { expected });
+    if (!committed) throw Error("Списки изменились в другой вкладке. Повторите загрузку.");
+    for (const [id, record] of allocations) {
+      docs.set(id, { ...record });
+      savedRecords.set(id, { value: record, version: committed.get(prefix + id) });
+    }
+    if (changes.has(folderStorageKey)) folders = changes.get(folderStorageKey);
+    privateSync?.queue();
+    if (!doc && availableDocs().length) {
+      doc = availableDocs()[0];
+      selected = 0;
+      render();
+    }
+    nav();
+    return { imported, templateCount, folderCount };
+  });
+  return result.imported || result.templateCount || result.folderCount
+    ? "Загружено: документов " + result.imported + ", папок " +
+      result.folderCount + ", шаблонов " + result.templateCount + "."
+    : "Эти данные уже есть в студии.";
+}
+
+function confirmStorageClear() {
+  if (liveEdit || resettingStorage) return;
+  const panel = dialog("Очистить локальную базу?",
+    "<p>Документы всех списков, корзина, шаблоны и авторский доступ будут удалены из этого браузера.</p>" +
+    "<p>Сначала выгрузите резервную копию всех списков. Если пользуетесь личной синхронизацией, сохраните приватный ключ и дождитесь отправки правок.</p>" +
+    '<div class="dialog-actions"><button data-cancel>Отмена</button>' +
+    '<button data-clear class="danger">Удалить данные из браузера</button></div><p role="status"></p>');
+  const cancel = panel.querySelector("[data-cancel]");
+  const clear = panel.querySelector("[data-clear]");
+  cancel.onclick = storageDialog;
+  clear.onclick = async () => {
+    if (resettingStorage || liveEdit) return;
+    clear.disabled = cancel.disabled = true;
+    const feedback = panel.querySelector('[role="status"]');
+    feedback.textContent = "Очищаем хранилище…";
+    clearTimeout(timer);
+    resettingStorage = true;
+    let filesCleared = false;
+    try {
+      await privateSync?.pause();
+      await storageWork;
+      await disk.clear();
+      filesCleared = true;
+      await clearAuthorAccess();
+      clearLegacyStorage();
+      // This flag keeps the tab empty on reload rather than creating a sample.
+      localStorage.setItem("buro:active", "");
+      localStorage.removeItem(activeWorkspaceKey);
+      sessionStorage.removeItem(sessionKey);
+      localStorage.setItem("speccraft:storage-reset", crypto.randomUUID());
+      disk.announceReset();
+      try { sessionStorage.setItem("speccraft:storage-cleared", "1"); } catch { /* Optional. */ }
+      reloadAfterStorageClear();
+    } catch (error) {
+      if (filesCleared) {
+        feedback.textContent = "База документов очищена. Остальные данные удалить не удалось. " + error.message;
+        disk.announceReset();
+        return;
+      }
+      resettingStorage = false;
+      privateSync?.resume();
+      clear.disabled = cancel.disabled = false;
+      feedback.textContent = error.message || "Не удалось очистить базу.";
+    }
   };
 }
 
+function storageDialog() {
+  storagePanel(dialog("Хранилище", ""), {
+    markdown: md,
+    readOnly: !!liveEdit,
+    context: workspaceId
+      ? "Сейчас открыт список личного пространства. Облачная копия хранится отдельно."
+      : "Сейчас открыт локальный список документов.",
+    stats: storageStats,
+    backups: workspaceBackups,
+    restore: restoreBackups,
+    confirmClear: confirmStorageClear,
+    trash: trashDialog,
+    download,
+  });
+}
 let privateStatus = "";
 const privateSave = $("#private-save");
 const privateWorkspaceDetails = () => "Файлов " + availableDocs().length + " · папок " + folders.length;
@@ -4773,26 +4994,46 @@ function updatePrivateStatus(message) {
 }
 
 function replacePrivateWorkspace(before, after) {
-  if (JSON.stringify(readWorkspace(storageKeys)) !== JSON.stringify(before)) return false;
-  writeWorkspace(storageKeys, after);
-  const active = doc?.id;
-  const changed = new Map(after.documents.map((item) => [item.id, item]));
-  for (const id of docs.keys()) {
-    const next = changed.get(id);
-    if (JSON.stringify(next) !== savedRecords.get(id)) history.delete(id);
-  }
-  docs.clear();
-  savedRecords.clear();
-  for (const record of after.documents) {
-    docs.set(record.id, record);
-    savedRecords.set(record.id, localStorage.getItem(prefix + record.id));
-  }
-  folders = after.folders;
-  const next = docs.get(active);
-  doc = next && !next.trashed ? next : availableDocs()[0];
-  nav();
-  render();
-  return true;
+  return serializeStorage(async () => {
+    const current = doc;
+    if (resettingStorage || !privateSyncCanApply() ||
+        (current && !sameRecord(current, savedRecords.get(current.id)?.value))) return false;
+    const committed = await writeWorkspace(disk, storageKeys, after, before);
+    if (!committed) return false;
+    const active = doc;
+    const dirty = active && !liveEdit &&
+      !sameRecord(active, savedRecords.get(active.id)?.value);
+    const changed = new Map(after.documents.map((item) => [item.id, item]));
+    for (const id of docs.keys())
+      if (!sameRecord(changed.get(id), savedRecords.get(id)?.value)) history.delete(id);
+    for (const id of docs.keys()) {
+      if (dirty && id === active.id) continue;
+      docs.delete(id);
+      savedRecords.delete(id);
+    }
+    for (const record of after.documents) {
+      if (dirty && record.id === active.id) continue;
+      const key = prefix + record.id;
+      docs.set(record.id, { ...record });
+      savedRecords.set(record.id, {
+        value: record, version: committed.get(key) ?? before.entries.get(key)?.version,
+      });
+    }
+    folders = after.folders;
+    if (!liveEdit && !dirty) {
+      const next = docs.get(active?.id);
+      doc = next && !next.trashed ? next : availableDocs()[0];
+      render();
+    }
+    nav();
+    return true;
+  });
+}
+
+function privateSyncCanApply() {
+  return !liveEdit && !editor && !tableEdit && !inlineGraph && !inlineDrawing &&
+    !inlineBibliography && (!modal.open || openPanelKey === "private-sync") &&
+    document.activeElement !== source;
 }
 
 function privateWorkspaceDialog(message) {
@@ -4801,20 +5042,23 @@ function privateWorkspaceDialog(message) {
     panel.textContent = "Чтобы сменить личное пространство, выйдите из общего документа.";
     return;
   }
-  const saveFirst = () => {
+  const saveFirst = async () => {
     flush();
-    if (!save()) throw Error("Сначала сохраните текущие правки.");
+    if (!await save()) throw Error("Сначала сохраните текущие правки.");
   };
-  const addFromBrowser = (id) => {
+  const addFromBrowser = async (id) => {
     if (!isWorkspaceSource(id))
       throw Error("Локальные документы можно добавить в браузере, в котором создано пространство.");
     const target = workspaceKeys(id);
-    const current = readWorkspace(target);
-    const { workspace, documentsAdded, foldersAdded } =
-      addLocalWorkspace(current, readWorkspace(workspaceKeys("")));
+    const [current, guest] = await Promise.all([
+      readWorkspace(disk, target), readWorkspace(disk, workspaceKeys("")),
+    ]);
+    const { workspace, documentsAdded, foldersAdded } = addLocalWorkspace(current, guest);
     if (!documentsAdded && !foldersAdded) return false;
-    if (id !== workspaceId) writeWorkspace(target, workspace);
-    else if (!replacePrivateWorkspace(current, workspace))
+    const committed = id !== workspaceId
+      ? await writeWorkspace(disk, target, workspace, current)
+      : await replacePrivateWorkspace(current, workspace);
+    if (!committed)
       throw Error("Данные изменились в другой вкладке. Повторите добавление.");
     return true;
   };
@@ -4823,17 +5067,17 @@ function privateWorkspaceDialog(message) {
     status: () => privateStatus,
     details: privateWorkspaceDetails,
     message,
-    connect(id, include) {
-      saveFirst();
-      if (include && id !== workspaceId) addFromBrowser(id);
+    async connect(id, include) {
+      await saveFirst();
+      if (include && id !== workspaceId) await addFromBrowser(id);
       localStorage.setItem(activeWorkspaceKey, id);
       location.reload();
     },
     async addLocal() {
-      saveFirst();
+      await saveFirst();
       if (!await privateSync.flush()) return;
-      saveFirst();
-      if (!addFromBrowser(workspaceId)) {
+      await saveFirst();
+      if (!await addFromBrowser(workspaceId)) {
         updatePrivateStatus("Все локальные документы и папки уже в этом пространстве.");
         return;
       }
@@ -4841,11 +5085,11 @@ function privateWorkspaceDialog(message) {
         updatePrivateStatus("Локальные документы и папки добавлены и синхронизированы.");
     },
     async sync() {
-      saveFirst();
+      await saveFirst();
       await privateSync?.flush();
     },
     async leave(id) {
-      saveFirst();
+      await saveFirst();
       if (id && id === workspaceId && !await privateSync?.flush())
         throw Error("Дождитесь синхронизации перед выходом. Правки пока находятся в этом браузере.");
       if (id) await privateRequest("logout", {}, id);
@@ -4898,7 +5142,8 @@ const panelActions = {
   share: sharingDialog,
   "collaboration-conflict": compareLiveEdits,
   "edit-doc-label": editDocumentLabel,
-  transfer: transferDialog,
+  transfer: storageDialog,
+  storage: storageDialog,
   "private-sync": () => privateWorkspaceDialog(),
   trace: () => panels.trace(),
   links: () => {
@@ -5114,62 +5359,64 @@ document.addEventListener("keydown", (e) => {
     insertDialog();
   }
 });
-function syncFile(id) {
-  const raw = localStorage.getItem(prefix + id);
-  if (savedRecords.get(id) === raw) return;
-  const incoming = readDocument(id, raw);
-  if (raw !== null && !incoming) {
-    notice("Не удалось прочитать изменение из другой вкладки.");
-    return;
-  }
-  const active = id === doc?.id;
-  if (active) {
-    if (
-      incoming &&
-      !incoming.trashed &&
-      (editor ||
-        tableEdit ||
-        inlineGraph ||
-        inlineDrawing ||
-        modal.open ||
-        document.activeElement === source)
-    )
-      return;
-    flush();
-    if (JSON.stringify(doc) !== savedRecords.get(id) && !save()) return;
-  }
-  if (incoming) {
-    docs.set(id, incoming);
-    savedRecords.set(id, raw);
-  } else {
-    docs.delete(id);
-    savedRecords.delete(id);
-    history.delete(id);
-  }
-  if (id === doc?.id) {
-    if (modal.open) modal.close();
-    activate(incoming && !incoming.trashed ? incoming : availableDocs()[0]);
-  } else if (!doc && incoming && !incoming.trashed) activate(incoming);
-  else nav();
-}
-window.addEventListener("storage", (event) => {
-  if (event.key === activeWorkspaceKey && activeWorkspace() !== workspaceId) {
-    if (liveEdit) return;
-    flush();
-    save();
-    location.reload();
-    return;
-  }
-  if (event.key?.startsWith(prefix)) syncFile(event.key.slice(prefix.length));
-  if (event.key === folderStorageKey) {
-    try {
-      folders = readFolders(JSON.parse(event.newValue));
-      nav();
-    } catch {
-      notice("Не удалось прочитать папки из другой вкладки.");
+async function refreshStoredWorkspace(keys) {
+  const ids = keys.filter((key) => key.startsWith(prefix));
+  const refreshFolders = keys.includes(folderStorageKey);
+  if (!ids.length && !refreshFolders) return;
+  return serializeStorage(async () => {
+    const entries = await disk.read({ keys: refreshFolders ? [...ids, folderStorageKey] : ids });
+    for (const key of ids) {
+      const id = key.slice(prefix.length);
+      const entry = entries.get(key);
+      const baseline = savedRecords.get(id);
+      if (baseline?.version === entry?.version) continue;
+      const active = id === doc?.id;
+      if (active && (editor || tableEdit || inlineGraph || inlineDrawing ||
+          document.activeElement === source || !sameRecord(doc, baseline?.value))) continue;
+      if (entry && validDocument(entry.value, id)) {
+        docs.set(id, { ...entry.value });
+        savedRecords.set(id, entry);
+      } else {
+        docs.delete(id);
+        savedRecords.delete(id);
+        history.delete(id);
+      }
+      if (!liveEdit && (active || (!doc && entry && !entry.value.trashed))) {
+        const next = docs.get(id);
+        doc = next && !next.trashed ? next : availableDocs()[0];
+        if (!doc) selected = 0;
+        render();
+      }
     }
+    if (refreshFolders) folders = readFolders(entries.get(folderStorageKey)?.value);
+    nav();
+    privateSync?.queue();
+  });
+}
+
+let reloadingForStorage = false;
+function reloadAfterStorageClear() {
+  if (reloadingForStorage) return;
+  reloadingForStorage = resettingStorage = true;
+  void privateSync?.pause();
+  location.reload();
+}
+disk?.subscribe(({ keys, reset }) => {
+  if (reset) reloadAfterStorageClear();
+  else if (keys && !resettingStorage)
+    void refreshStoredWorkspace(keys).catch(() => notice("Не удалось прочитать изменения из другой вкладки."));
+});
+window.addEventListener("storage", async (event) => {
+  if (event.key === "speccraft:storage-reset" && event.newValue) {
+    reloadAfterStorageClear();
+    return;
   }
-  if (event.key?.startsWith(prefix) || event.key === folderStorageKey) privateSync?.queue();
+  if (event.key === activeWorkspaceKey && activeWorkspace() !== workspaceId) {
+    if (liveEdit || resettingStorage) return;
+    flush();
+    await save();
+    location.reload();
+  }
 });
 window.addEventListener("pagehide", () => {
   closeSpeakerNotesWindow();
@@ -5219,16 +5466,24 @@ try {
   // Leave the toolbar visible if browser storage is unavailable.
 }
 save();
-if (!loaded) notice("Не удалось восстановить часть локальных данных");
+if (!loaded) notice("Не удалось перенести или прочитать часть локальных данных.");
+try {
+  if (sessionStorage.getItem("speccraft:storage-cleared")) {
+    sessionStorage.removeItem("speccraft:storage-cleared");
+    notice("Локальная база очищена.");
+  }
+} catch { /* Optional. */ }
 
-if (workspaceId) {
+if (workspaceId && disk) {
   privateSync = personalSync({
     workspace: workspaceId,
-    read: () => readWorkspace(storageKeys),
+    storage: disk,
+    read: async () => {
+      await storageWork;
+      return readWorkspace(disk, storageKeys);
+    },
     apply: replacePrivateWorkspace,
-    canApply: () => !liveEdit && !editor && !tableEdit && !inlineGraph && !inlineDrawing &&
-      !inlineBibliography && (!modal.open || openPanelKey === "private-sync") &&
-      document.activeElement !== source,
+    canApply: privateSyncCanApply,
     status: updatePrivateStatus,
   });
   updatePrivateStatus("Проверяем личное пространство…");

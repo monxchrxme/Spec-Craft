@@ -84,22 +84,18 @@ async function publish(workspace, snapshot, etag) {
   }
 }
 
-export function personalSync({ workspace, read, apply, canApply, status }) {
+export function personalSync({ workspace, storage, read, apply, canApply, status }) {
   const key = "speccraft:private-base:" + workspace;
-  let inFlight, timer, pending = false;
+  let inFlight, timer, pending = false, paused = false;
   const initial = () => ({ etag: null, summary: blankSummary() });
-  const readBase = () => {
-    try {
-      return JSON.parse(localStorage.getItem(key)) || initial();
-    } catch {
-      return initial();
-    }
-  };
-  const retainBase = (etag, summary) => localStorage.setItem(key, JSON.stringify({ etag, summary }));
+  const readBase = async () =>
+    (await storage.read({ keys: [key] })).get(key)?.value || initial();
+  const retainBase = (etag, summary) =>
+    storage.commit(new Map([[key, { etag, summary }]]), { broadcast: false });
 
   async function run() {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const base = readBase();
+      const base = await readBase();
       const manifest = await privateRequest("", undefined, workspace, { etag: base.etag });
       let remote;
       try {
@@ -109,7 +105,8 @@ export function personalSync({ workspace, read, apply, canApply, status }) {
         throw error;
       }
       const theirSummary = remote ? await workspaceSummary(remote) : base.summary;
-      const mine = read();
+      if (paused) return false;
+      const mine = await read();
       const mySummary = await workspaceSummary(mine);
       let snapshot = mine, summary = mySummary, conflicts = 0;
       const etag = manifest.unchanged ? base.etag : manifest.etag;
@@ -117,19 +114,20 @@ export function personalSync({ workspace, read, apply, canApply, status }) {
         ({ workspace: snapshot, conflicts } = mergeWorkspace(base.summary, mine, remote, mySummary, theirSummary));
         summary = await workspaceSummary(snapshot);
         if (!sameWorkspaceSummary(summary, mySummary)) {
-          if (!canApply()) {
+          if (paused || !canApply()) {
             status("Завершите редактирование, чтобы получить изменения с другого устройства.");
             return false;
           }
-          if (!apply(mine, snapshot)) continue;
+          if (!await apply(mine, snapshot)) continue;
         }
       }
-      retainBase(etag, theirSummary);
+      if (paused) return false;
+      await retainBase(etag, theirSummary);
       if (!sameWorkspaceSummary(summary, theirSummary)) {
         status("Синхронизация личных документов…");
         try {
           const saved = await publish(workspace, snapshot, etag);
-          retainBase(saved.etag, summary);
+          if (!paused) await retainBase(saved.etag, summary);
         } catch (error) {
           if (error.status === 409) continue;
           throw error;
@@ -145,6 +143,7 @@ export function personalSync({ workspace, read, apply, canApply, status }) {
   }
 
   function flush() {
+    if (paused) return Promise.resolve(false);
     clearTimeout(timer);
     const sync = () => navigator.locks
       ? navigator.locks.request(key, { ifAvailable: true }, (lock) => lock ? run() : false)
@@ -164,6 +163,7 @@ export function personalSync({ workspace, read, apply, canApply, status }) {
     return inFlight;
   }
   function queue() {
+    if (paused) return;
     if (inFlight) {
       pending = true;
       return;
@@ -171,5 +171,16 @@ export function personalSync({ workspace, read, apply, canApply, status }) {
     clearTimeout(timer);
     timer = setTimeout(flush, 1500);
   }
-  return { queue, flush };
+  return {
+    queue, flush,
+    async pause() {
+      paused = true;
+      clearTimeout(timer);
+      await inFlight;
+    },
+    resume() {
+      paused = false;
+      queue();
+    },
+  };
 }
