@@ -1,3 +1,4 @@
+import { sendSnapshot } from "./snapshot-transfer.js";
 import { paintFormulaStyle } from "./document-style.js";
 import { paintMath } from "./math.js";
 import { documentOption, enhanceDocumentPicker } from "./document-picker.js";
@@ -64,31 +65,37 @@ export function reviewTargets(parts, live = false) {
 export async function reviewRequest(share, input) {
   const headers = {};
   if (share.owner) headers["X-Review-Owner"] = share.owner;
-  if (input) headers["Content-Type"] = "application/json";
   const url = "/api/review?id=" + encodeURIComponent(share.id);
-  const options = {
-    method: input ? "POST" : "GET",
-    headers,
-    body: input ? JSON.stringify(input) : undefined,
-    cache: "no-store",
-  };
-  let response;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      response = await fetch(url, options);
-    } catch {
-      throw Error("Не удалось подключиться к согласованию. Проверьте сеть.");
+  return sendSnapshot(input, async (payload, json) => {
+    const part = payload?.action === "snapshot-part";
+    const discard = payload?.action === "snapshot-discard";
+    const options = {
+      method: payload ? "POST" : "GET",
+      headers: payload ? { ...headers, "Content-Type": "application/json" } : headers,
+      body: payload ? (json ?? JSON.stringify(payload)) : undefined,
+      cache: "no-store",
+    };
+    let response;
+    const attempts = discard ? 1 : 3;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        response = await fetch(url, {
+          ...options, signal: AbortSignal.timeout?.(discard ? 6000 : 45000),
+        });
+      } catch {
+        throw Error("Не удалось подключиться к согласованию. Проверьте сеть.");
+      }
+      if (![502, 503, 504].includes(response.status) || attempt === attempts - 1) break;
+      // Publication and feedback mutations reuse the same identifiers on retry.
+      await new Promise((resolve) =>
+        setTimeout(resolve, 300 * (attempt + 1) + Math.random() * 200),
+      );
     }
-    if (![502, 503, 504].includes(response.status) || attempt === 2) break;
-    // Publication and feedback mutations reuse the same identifiers on retry.
-    await new Promise((resolve) =>
-      setTimeout(resolve, 300 * (attempt + 1) + Math.random() * 200),
-    );
-  }
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data?.snapshot)
-    throw Error(data?.error || "Согласование временно недоступно.");
-  return data;
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !(part || discard ? data?.ok : data?.snapshot))
+      throw Error(data?.error || "Согласование временно недоступно.");
+    return data;
+  });
 }
 
 export function showReview({

@@ -70,10 +70,11 @@ export async function savedAuthorAccesses() {
   return new Promise((resolve, reject) => {
     const transaction = database.transaction("documents");
     const store = transaction.objectStore("documents");
-    const keys = store.getAllKeys();
-    const records = store.getAll();
-    transaction.oncomplete = () => resolve(new Map(keys.result.map((key, index) =>
-      [key, records.result[index]])));
+    const ranges = ["buro", "speccraft"].map((key) =>
+      IDBKeyRange.bound(key + ":", key + ";", false, true));
+    const groups = ranges.map((range) => [store.getAllKeys(range), store.getAll(range)]);
+    transaction.oncomplete = () => resolve(new Map(groups.flatMap(([keys, records]) =>
+      keys.result.map((key, index) => [key, records.result[index]]))));
     transaction.onabort = () => reject(transaction.error);
   });
 }
@@ -87,3 +88,7 @@ export async function clearAuthorAccess() {
     transaction.onabort = () => reject(transaction.error);
   });
 }
+
+export const readSharedDraft = (document, tab) => access("draft:" + document + ":" + tab);
+export const writeSharedDraft = (document, tab, draft) =>
+  access("draft:" + document + ":" + tab, () => draft);

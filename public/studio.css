@@ -1775,16 +1775,14 @@ footer {
   font-size: 12px;
   color: var(--muted);
 }
-#save:empty {
+#save:empty,
+footer:not(:has(> #save:not(:empty), > #private-save:not([hidden]):not(:empty), > button:not([hidden]))) {
   display: none;
 }
 #private-save {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-#wordcount {
-  margin-inline-start: auto;
 }
 .hide-side #workspace {
   --sidebar-space: 0px;

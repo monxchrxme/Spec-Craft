@@ -1,3 +1,4 @@
+import { sharedDraft } from "./shared-draft.js";
 import { storagePanel } from "./storage-panel.js";
 import { exportTree, zipExport } from "./workspace-transfer.js";
 import { clearLegacyStorage, migrateLegacyStorage, openStudioStorage } from "./studio-storage.js";
@@ -426,16 +427,8 @@ function save() {
     }
   });
 }
-function updateWordcount() {
-  const plain = doc.body
-    .replace(/^`{3,}(?:studio-diagram|excalidraw)[^\n]*\n[\s\S]*?^`{3,}\s*$/gim, "")
-    .replace(/data:image\/[a-z]+;base64,[A-Za-z\d+/=]+/gi, "");
-  $("#wordcount").textContent =
-    (plain.match(/[\p{L}\p{N}]+/gu) || []).length + " слов";
-}
 function changed() {
   markLocalEdit(doc);
-  updateWordcount();
   clearTimeout(timer);
   timer = setTimeout(save, 300);
 }
@@ -1225,7 +1218,6 @@ function render() {
     sourcePane.show(false);
     source.value = "";
     outline();
-    $("#wordcount").textContent = "";
     return;
   }
   updateDocumentLabel();
@@ -1274,7 +1266,6 @@ function render() {
   void paintMath(host);
   void paintMermaid(host);
   paintDrawings(host);
-  updateWordcount();
 }
 function removeBlocks(spans, focusIndex) {
   const scrollTop = viewport.scrollTop;
@@ -4071,7 +4062,7 @@ async function sharingDialog() {
         if (!record || record.trashed) throw Error("Файл недоступен.");
         const snapshot = snapshotOf(record);
         snapshot.body = identifyDiagrams(snapshot.body);
-        await collaborationRequest(share, { action: "publish", snapshot });
+        await collaborationRequest(share, { action: "publish", snapshot }, undefined, { summary: true });
         const published = { ...share, published: true };
         // The key was durable before publishing. The same cloud document can
         // be reopened even if we cannot persist its published flag this time.
@@ -4278,7 +4269,7 @@ async function pullPersonalChanges(panel, session, id) {
           revision: state.revision,
           requestId: crypto.randomUUID(),
           author: participantName(),
-        });
+        }, undefined, { baseBody: cloud.body });
       } catch (error) {
         if (error.status === 409)
           throw Error("Общий документ изменился. Откройте «Поделиться» и повторите перенос.");
@@ -4526,8 +4517,11 @@ document.addEventListener(
   true,
 );
 
-function startLiveEditing(share, initial) {
+async function startLiveEditing(share, initial) {
   if (!["owner", "editor"].includes(initial.role)) return;
+  const review = stopReview;
+  const draftStorage = await sharedDraft(share.id);
+  if (stopReview !== review || liveEdit) return;
   stopReview?.();
   stopReview = null;
   const session = {
@@ -4549,6 +4543,7 @@ function startLiveEditing(share, initial) {
   session.client = liveSession({
     share,
     initial,
+    draftStorage,
     get: () => snapshotOf(doc),
     author: participantName,
     apply(snapshot) {

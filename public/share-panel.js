@@ -81,7 +81,10 @@ export function sharePanel({
     busy = false;
 
   async function ensure() {
-    if (!share?.published) share = await publish();
+    if (!share?.published) {
+      status.textContent = "Публикуем документ…";
+      share = await publish();
+    }
     return share;
   }
 
@@ -126,7 +129,7 @@ export function sharePanel({
             const result = await collaborationRequest(share, {
               action: "revoke",
               invitation: invitation.id,
-            });
+            }, undefined, { summary: true });
             links(result.invitations);
             if (
               currentLink.value === collaborationUrl(share.id, invitation.key)
@@ -147,7 +150,7 @@ export function sharePanel({
 
   async function copyInvitation(role, separate = false) {
     await ensure();
-    const data = await collaborationRequest(share);
+    const data = await collaborationRequest(share, undefined, undefined, { summary: true });
     let invitation =
       !separate && data.invitations.findLast((item) => item.role === role);
     if (!invitation) {
@@ -157,7 +160,7 @@ export function sharePanel({
         action: "invite",
         role,
         requestId: pending.requestId,
-      });
+      }, undefined, { summary: true });
       invitation = result.invitations.find(
         (item) => item.id === pending.requestId,
       );
@@ -197,7 +200,7 @@ export function sharePanel({
   };
   if (share?.published)
     void perform(async () =>
-      links((await collaborationRequest(share)).invitations),
+      links((await collaborationRequest(share, undefined, undefined, { summary: true })).invitations),
     );
   else links([]);
 }

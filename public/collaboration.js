@@ -1,3 +1,5 @@
+import { directSnapshotRequestLimit, sendSnapshot } from "./snapshot-transfer.js";
+import { makePatch, validPatch } from "./workflow-model.js";
 import { mergeDocument, sameSnapshot, snapshotOf } from "./merge-document.js";
 
 export const roleLabels = {
@@ -22,35 +24,47 @@ export async function collaborationRequest(
   const headers = {};
   if (share.owner) headers["X-Document-Owner"] = share.owner;
   if (share.key) headers["X-Document-Invite"] = share.key;
-  if (input) headers["Content-Type"] = "application/json";
+
   const url =
     "/api/collaboration?id=" +
     encodeURIComponent(share.id) +
     (Number.isSafeInteger(revision) ? "&revision=" + revision : "") +
+    (options.summary ? "&summary=1" : "") +
     (options.workflow ? "&workflow=1" : "") +
     (Number.isSafeInteger(options.version)
       ? "&version=" + options.version
       : "");
-  let response;
-  try {
-    response = await fetch(url, {
-      method: input ? "POST" : "GET",
-      headers,
-      body: input ? JSON.stringify(input) : undefined,
-      cache: "no-store",
-      signal: AbortSignal.timeout?.(12_000),
-    });
-  } catch {
-    throw Error("Нет связи с общим документом. Проверьте сеть.");
+  if (input?.action === "save" && typeof options.baseBody === "string" &&
+      typeof input.snapshot?.body === "string" &&
+      input.snapshot.body.length >= directSnapshotRequestLimit / 4) {
+    const { body, ...snapshot } = input.snapshot;
+    const patch = makePatch(options.baseBody, 0, options.baseBody.length, body);
+    if (validPatch(patch)) input = { ...input, snapshot, patch };
   }
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data?.role) {
-    const error = Error(data?.error || "Общий документ временно недоступен.");
-    error.status = response.status;
-    error.current = data?.current;
-    throw error;
-  }
-  return data;
+  return sendSnapshot(input, async (payload, json) => {
+    const transfer = payload?.action === "snapshot-part" || payload?.action === "snapshot-discard";
+    const timeout = payload?.action === "snapshot-discard" ? 6000 : payload?.action === "presence" ? 12000 : 45000;
+    let response;
+    try {
+      response = await fetch(url, {
+        method: payload ? "POST" : "GET",
+        headers: payload ? { ...headers, "Content-Type": "application/json" } : headers,
+        body: payload ? (json ?? JSON.stringify(payload)) : undefined,
+        cache: "no-store",
+        signal: AbortSignal.timeout?.(timeout),
+      });
+    } catch {
+      throw Error("Нет связи с общим документом. Проверьте сеть.");
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !(transfer ? data?.ok : data?.role)) {
+      const error = Error(data?.error || "Общий документ временно недоступен.");
+      error.status = response.status;
+      error.current = data?.current;
+      throw error;
+    }
+    return data;
+  });
 }
 
 export function liveSession({
@@ -61,8 +75,8 @@ export function liveSession({
   canApply,
   status,
   author,
+  draftStorage,
 }) {
-  const storageKey = "speccraft:draft:" + share.id;
   let base = {
       revision: initial.revision,
       snapshot: snapshotOf(initial.snapshot),
@@ -75,39 +89,16 @@ export function liveSession({
     lastWrite,
     queued = false,
     revoked = false;
-  const draft = recoverDraft();
+  const draft = draftStorage.recovered;
   if (draft) {
     base = draft.base;
     apply(draft.mine);
     if (initial.revision !== base.revision) remote = initial;
   }
 
-  function recoverDraft() {
-    try {
-      const record = JSON.parse(sessionStorage.getItem(storageKey));
-      if (
-        Number.isSafeInteger(record?.base?.revision) &&
-        [record.base.snapshot, record.mine].every(
-          (item) =>
-            typeof item?.body === "string" && typeof item.name === "string",
-        )
-      )
-        return record;
-    } catch {
-      // A disabled or damaged browser store leaves the cloud document available.
-    }
-    return null;
-  }
-
   function remember() {
-    try {
-      const mine = get();
-      if (sameSnapshot(mine, base.snapshot))
-        sessionStorage.removeItem(storageKey);
-      else sessionStorage.setItem(storageKey, JSON.stringify({ mine, base }));
-    } catch {
-      // The current draft can still be downloaded from the editor.
-    }
+    const mine = get();
+    draftStorage.write(sameSnapshot(mine, base.snapshot) ? null : { mine, base });
   }
 
   function update(next) {
@@ -151,7 +142,7 @@ export function liveSession({
           snapshot: current,
           requestId: lastWrite.id,
           author: author?.(),
-        });
+        }, undefined, { baseBody: base.snapshot.body });
         if (stopped) return;
         if (sameSnapshot(next.snapshot, current)) update(next);
         else {
@@ -232,7 +223,9 @@ export function liveSession({
     },
     async flush() {
       if (inFlight) await inFlight;
-      return sync();
+      const saved = await sync();
+      await draftStorage.flush();
+      return saved;
     },
     async refresh() {
       if (inFlight) await inFlight;

@@ -1,12 +1,11 @@
+import { blobStore } from "../lib/cloud-json-store.js";
 import {
-  get,
-  head,
-  put,
-  BlobPreconditionFailedError,
-  BlobNotFoundError,
-} from "@vercel/blob";
+  attachSnapshotBody, isSnapshotTransfer, sendSnapshotJson, snapshotTransfer, SnapshotUploadError,
+} from "../lib/snapshot-upload.js";
+import { markdownLimit, markdownLimitMessage } from "../public/snapshot-transfer.js";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { addReply, requestPattern, text } from "../lib/discussion.js";
+import { patchedBody, validPatch } from "../public/workflow-model.js";
 import {
   advance,
   anchorFor,
@@ -26,40 +25,11 @@ const inviteKey = (owner, id) =>
     .digest("hex")
     .slice(0, 48);
 
-const blobStore = {
-  async read(path, writable) {
-    const meta = writable
-      ? await head(path).catch((error) => {
-          if (error instanceof BlobNotFoundError) return null;
-          throw error;
-        })
-      : null;
-    if (writable && !meta) return null;
-    const result = await get(path, { access: "private", useCache: false });
-    if (result?.statusCode !== 200) return null;
-    return { data: await new Response(result.stream).json(), etag: meta?.etag };
-  },
-  async write(path, data, etag) {
-    try {
-      await put(path, JSON.stringify(data), {
-        access: "private",
-        contentType: "application/json",
-        ...(etag === undefined ? {} : { ifMatch: etag }),
-      });
-      return true;
-    } catch (error) {
-      if (error instanceof BlobPreconditionFailedError) return false;
-      if (etag === undefined && (await this.read(path, false))) return false;
-      throw error;
-    }
-  },
-};
 
 function snapshot(input) {
   if (
     !text(input?.name, 300) ||
     typeof input.body !== "string" ||
-    Buffer.byteLength(input.body) > 750_000 ||
     typeof input.kind !== "string" ||
     input.kind.length > 150
   )
@@ -145,12 +115,18 @@ function mutate(data, input, role, owner) {
           error: "Коллега изменил документ.",
           current: true,
         };
-      const next = snapshot(input.snapshot);
-      if (!next)
-        return {
-          status: 400,
-          error: "Проверьте параметры файла. Размер Markdown ограничен 750 КБ.",
-        };
+      let candidate = input.snapshot;
+      if (input.patch && candidate?.body === undefined) {
+        if (!validPatch(input.patch) ||
+            !data.snapshot.body.startsWith(input.patch.before, input.patch.offset) ||
+            input.patch.offset > data.snapshot.body.length)
+          return { status: 409, error: "Исходный фрагмент изменился.", current: true };
+        candidate = { ...candidate, body: patchedBody(data.snapshot.body, input.patch, true) };
+      }
+      const next = snapshot(candidate);
+      if (!next) return { status: 400, error: "Проверьте параметры документа." };
+      if (Buffer.byteLength(next.body) > markdownLimit)
+        return { status: 413, error: markdownLimitMessage };
       if (JSON.stringify(next) === JSON.stringify(data.snapshot))
         return { unchanged: true, accepted: true };
       advance(data, next, authorOf(role, input.author));
@@ -235,7 +211,7 @@ export function collaborationHandler(store = blobStore) {
   return async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
-    const send = (status, data) => res.status(status).json(data);
+    const send = (status, data) => sendSnapshotJson(res, status, data);
     const denied = () =>
       send(404, { error: "Документ недоступен. Возможно, ссылка отозвана." });
     const id = req.query.id;
@@ -263,21 +239,36 @@ export function collaborationHandler(store = blobStore) {
     )
       return send(403, { error: "Откройте документ в SpecCraft." });
     const path = "documents/" + id + ".json";
-    const input = req.body || {};
+    let input = req.body || {};
     const workflow = req.query.workflow === "1";
+    const summary = req.query.summary === "1";
+    const documentView = (data, role, known) =>
+      view(data, role, owner, summary ? data.revision : known, workflow);
     try {
+      if (post && isSnapshotTransfer(input.action)) {
+        const credential = secret.test(owner) ? owner : key;
+        await snapshotTransfer(store, path, credential, input, async (purpose) => {
+          if (!["publish", "save"].includes(purpose)) return false;
+          const record = await store.read(path, false);
+          const role = record && permission(record.data, owner, key);
+          return purpose === "publish"
+            ? secret.test(owner) && (!record || role === "owner")
+            : role === "owner" || (role === "editor" && credential === key);
+        });
+        return send(200, { ok: true });
+      }
       if (post && input.action === "publish") {
-        const initial = snapshot(input.snapshot);
-        if (!secret.test(owner) || !initial)
-          return send(400, {
-            error:
-              "Проверьте параметры файла. Размер Markdown ограничен 750 КБ.",
-          });
+        if (!secret.test(owner)) return denied();
         const original = await store.read(path, false);
         if (original)
           return permission(original.data, owner) === "owner"
-            ? send(200, view(original.data, "owner", owner))
+            ? send(200, documentView(original.data, "owner"))
             : denied();
+        if (input.upload) input = await attachSnapshotBody(store, path, owner, input);
+        const initial = snapshot(input.snapshot);
+        if (!initial) return send(400, { error: "Проверьте параметры документа." });
+        if (Buffer.byteLength(initial.body) > markdownLimit)
+          return send(413, { error: markdownLimitMessage });
         const data = {
           ownerHash: hash(owner),
           snapshot: initial,
@@ -288,10 +279,10 @@ export function collaborationHandler(store = blobStore) {
           writes: [],
         };
         if (await store.write(path, data))
-          return send(201, view(data, "owner", owner));
+          return send(201, documentView(data, "owner"));
         const written = await store.read(path, false);
         return written && permission(written.data, owner) === "owner"
-          ? send(200, view(written.data, "owner", owner))
+          ? send(200, documentView(written.data, "owner"))
           : denied();
       }
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -328,7 +319,12 @@ export function collaborationHandler(store = blobStore) {
           const known = /^[0-9]+$/.test(req.query.revision || "")
             ? Number(req.query.revision)
             : undefined;
-          return send(200, view(data, role, owner, known, workflow));
+          return send(200, documentView(data, role, known));
+        }
+        if (input.action === "save" && input.upload && input.snapshot?.body === undefined &&
+            input.revision === data.revision && !data.writes.includes(input.requestId) &&
+            (role === "owner" || role === "editor")) {
+          input = await attachSnapshotBody(store, path, role === "owner" ? owner : key, input);
         }
         const result = mutate(data, input, role, owner);
         if (result.error)
@@ -338,12 +334,14 @@ export function collaborationHandler(store = blobStore) {
           });
         if (result.unchanged || (await store.write(path, data, etag)))
           return send(200, {
-            ...view(data, role, owner, undefined, workflow),
+            ...documentView(data, role),
             ...(result.accepted ? { accepted: true } : {}),
           });
       }
       return send(409, { error: "Документ изменился. Повторите действие." });
     } catch (error) {
+      if (error instanceof SnapshotUploadError)
+        return send(error.status, { error: error.message });
       console.error("collaboration-storage", error?.name);
       return send(503, {
         error: "Хранилище общих документов временно недоступно.",

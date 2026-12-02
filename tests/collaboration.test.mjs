@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { collaborationHandler } from "../api/collaboration.js";
+import { reviewHandler } from "../api/review.js";
+import { markdownLimit, sendSnapshot } from "../public/snapshot-transfer.js";
 import { mergeDocument } from "../public/merge-document.js";
 import { mergeAuthorAccess } from "../public/author-access.js";
 import { addReply } from "../lib/discussion.js";
@@ -14,6 +16,8 @@ import {
 function memoryStore() {
   const records = new Map();
   return {
+    paths: () => [...records.keys()],
+    async remove(paths) { for (const path of paths) records.delete(path); },
     async read(path) {
       return structuredClone(records.get(path) || null);
     },
@@ -43,11 +47,13 @@ test("saved author access retains its own document and the latest publication an
   assert.deepEqual(mergeAuthorAccess(pending, { ...published, id: "different" }), pending);
 });
 function harness() {
-  const handler = collaborationHandler(memoryStore());
+  const storage = memoryStore();
+  const handler = collaborationHandler(storage);
   const id = "a".repeat(48),
     owner = "b".repeat(48);
   async function request(input, key = owner, headers = {}, query = {}) {
-    let code, result;
+    let code, result, streamed;
+    const chunks = [];
     await handler(
       {
         method: input ? "POST" : "GET",
@@ -63,7 +69,14 @@ function harness() {
         body: input,
       },
       {
+        set statusCode(value) { code = value; },
         setHeader() {},
+        write(chunk) { chunks.push(chunk); return true; },
+        end(tail) {
+          streamed = chunks.length > 0;
+          chunks.push(Buffer.from(tail));
+          result = JSON.parse(Buffer.concat(chunks).toString());
+        },
         status(value) {
           code = value;
           return this;
@@ -74,7 +87,7 @@ function harness() {
         },
       },
     );
-    return { code, ...result };
+    return { code, ...result, streamed };
   }
   const save = (snapshot, revision) => ({
     action: "save",
@@ -88,7 +101,7 @@ function harness() {
     assert.equal(created.code, 200);
     return created.invitations.find((invite) => invite.id === id);
   }
-  return { request, invite, save };
+  return { request, invite, save, storage };
 }
 
 test("link roles are enforced by the server and owner can revoke one invitation", async () => {
@@ -443,4 +456,101 @@ test("ambiguous or deleted source substrings do not rebase onto another occurren
   assert.equal(patchOffset("пролог\nдо Слово после", patch), 10);
   assert.equal(patchOffset("до Слово после\nдо Слово после", patch), null);
   assert.equal(patchOffset("раздел со Слово в другом окружении", patch), null);
+});
+
+test("large shared Markdown is staged privately, returned as a stream and editable by its invite role", async () => {
+  const { request, invite, save, storage } = harness();
+  const body = "# Общее 💡\r\n" + "a".repeat(4_600_000) + "\r\n\ud800";
+  const snapshot = { ...sample, body };
+  let partCount = 0;
+  let staged;
+  const send = async (input, key, query) => {
+    const result = await request(input, key, {}, query);
+    if (input.action === "snapshot-part") {
+      partCount++;
+      staged = input;
+    }
+    if (result.code >= 400) throw Object.assign(Error(result.error), { status: result.code });
+    return result;
+  };
+
+  const published = await sendSnapshot({ action: "publish", snapshot },
+    (input) => send(input, undefined, { summary: "1" }));
+  assert.equal(published.code, 201);
+  assert.equal(published.snapshot, undefined);
+  assert.ok(partCount > 1);
+  assert.equal(storage.paths().length, 1);
+
+  const reader = await invite("reader"), editor = await invite("editor");
+  assert.equal((await request(staged, reader.key)).code, 403);
+  const remote = await request(undefined, reader.key);
+  assert.equal(remote.streamed, true);
+  assert.equal(remote.snapshot.body, body);
+
+  const { body: _, ...metadata } = snapshot;
+  const edited = body.replace("Общее", "Новое");
+  const input = {
+    ...save(metadata, 0), patch: makePatch(body, 0, body.length, edited),
+  };
+  assert.equal((await request(input, reader.key)).code, 403);
+  assert.equal((await request(input, editor.key)).snapshot.body, edited);
+  assert.equal((await request(input, editor.key)).revision, 1);
+
+  const version = await request(undefined, editor.key, {}, { version: "0" });
+  assert.equal(version.version.snapshot.body, body);
+  assert.equal(version.streamed, true);
+});
+
+test("incomplete or unauthorized uploads never publish and are discarded on failure", async () => {
+  const { request, storage } = harness();
+  const body = "a".repeat(4_600_000);
+  let upload;
+  const failing = async (input) => {
+    if (input.action === "snapshot-part") {
+      upload = input.upload;
+      if (input.part === 1) throw Error("offline");
+    }
+    const result = await request(input);
+    if (result.code >= 400) throw Error(result.error);
+    return result;
+  };
+  await assert.rejects(sendSnapshot({ action: "publish", snapshot: { ...sample, body } }, failing), /offline/);
+  assert.equal(storage.paths().length, 0);
+  assert.equal((await request(undefined)).code, 404);
+  assert.equal((await request({ action: "publish", snapshot: { name: sample.name, kind: "" }, upload })).code, 409);
+
+  let sent = false;
+  await assert.rejects(sendSnapshot({
+    action: "publish", snapshot: { ...sample, body: "я".repeat(markdownLimit / 2 + 1) },
+  }, () => { sent = true; }), /12 МБ/);
+  assert.equal(sent, false);
+});
+
+test("large published versions support review and remain immutable on repeat publication", async () => {
+  const store = memoryStore();
+  const handler = reviewHandler(store);
+  const id = "c".repeat(48), owner = "d".repeat(48);
+  async function request(input, credential = owner) {
+    let code, result;
+    await handler({
+      method: input ? "POST" : "GET",
+      query: { id },
+      headers: { "x-review-owner": credential, host: "spec.test", origin: "https://spec.test" },
+      body: input,
+    }, {
+      setHeader() {},
+      status(status) { code = status; return this; },
+      json(data) { result = data; },
+    });
+    if (code >= 400) throw Object.assign(Error(result.error), { status: code });
+    return result;
+  }
+  const body = "# Снимок\n" + "a".repeat(3_200_000);
+  const publish = { action: "publish", snapshot: { name: "Файл.md", title: "Снимок", body }, anchors: ["document"] };
+  await sendSnapshot(publish, request);
+  assert.equal(store.paths().length, 1);
+  assert.equal((await request(undefined, "")).snapshot.body, body);
+  assert.equal((await request({ ...publish, snapshot: { ...publish.snapshot, body: "# Подмена" } })).snapshot.body, body);
+  const comment = { action: "comment", author: "Коллега", text: "Вижу фото", target: "document", requestId: randomUUID() };
+  assert.equal((await request(comment, "")).comments[0].text, comment.text);
 });
